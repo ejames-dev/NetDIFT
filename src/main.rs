@@ -230,8 +230,7 @@ fn main() {
 
 fn is_loopback_addr(addr: &str) -> bool {
     addr.parse::<SocketAddr>()
-        .map(|sa| sa.ip().is_loopback())
-        .unwrap_or(false)
+        .is_ok_and(|sa| sa.ip().is_loopback())
 }
 
 fn resolve_admin_token() -> (String, bool) {

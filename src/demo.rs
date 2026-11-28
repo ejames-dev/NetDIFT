@@ -516,10 +516,9 @@ pub fn run_demo<W: Write>(opts: &DemoOptions, out: &mut W) -> Result<DemoSummary
     })
 }
 
-fn spawn_mock_http(
-    stop: Arc<AtomicBool>,
-    handler: Arc<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>,
-) -> Result<SocketAddr, String> {
+type MockHttpHandler = Arc<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
+
+fn spawn_mock_http(stop: Arc<AtomicBool>, handler: MockHttpHandler) -> Result<SocketAddr, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind mock http: {e}"))?;
     let addr = listener
         .local_addr()

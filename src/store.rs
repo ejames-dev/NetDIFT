@@ -489,7 +489,7 @@ impl SessionStore {
             .values()
             .filter(|s| now.signed_duration_since(s.last_seen) <= g.session_ttl)
             .collect();
-        active_refs.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+        active_refs.sort_by_key(|a| std::cmp::Reverse(a.last_seen));
 
         let mut metrics = g.metrics.clone();
         metrics.active_sessions = active_refs.len();
