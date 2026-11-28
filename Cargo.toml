@@ -1,0 +1,29 @@
+[package]
+name = "netdift"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+authors = ["Evan Newman"]
+description = "Deterministic network-layer Dynamic Information Flow Tracking (DIFT) and monotonic capability-attenuation gateway for AI agents."
+license = "MIT"
+repository = "https://github.com/ejames-dev/NetDIFT"
+homepage = "https://github.com/ejames-dev/NetDIFT"
+keywords = ["security", "ai-security", "ifc", "proxy", "taint-tracking"]
+categories = ["network-programming", "command-line-utilities"]
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4.5", features = ["derive"] }
+hex = "0.4"
+hmac = "0.12"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

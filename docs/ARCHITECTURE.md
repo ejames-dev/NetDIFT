@@ -1,0 +1,138 @@
+# NetDIFT Architecture & Formal Information-Flow Model
+
+> **Deterministic network-layer Dynamic Information Flow Tracking (DIFT) and monotonic capability attenuation for internal AI agents.**
+
+---
+
+## 1. Threat Model & Core Thesis
+
+When organizations deploy autonomous internal agents (coding agents, SRE/DevOps agents, ticket triage agents, MCP-connected research assistants), attackers no longer need to compromise the agent's model weights—they hijack the agent through **indirect prompt injection** hidden inside public GitHub issues, pull requests, external web pages, support tickets, or compromised external MCP servers.
+
+Once hijacked, an internal agent becomes an **automated insider pivot** capable of:
+
+1. **Secret Exfiltration (The "Lethal Trifecta"):** Reading confidential secrets/data + ingesting untrusted external instructions + making an outbound HTTP/URL-query/DNS call to leak the secret.
+2. **Lateral Control-Plane Writes (SSRF / Biba Integrity Violation):** Using its legitimate internal network access to invoke mutating APIs (`POST`/`PUT`/`DELETE` to K8s, IAM, CI/CD, Vault) or privileged MCP tools (`deploy_release`, `exec_shell`, `write_secret`).
+3. **DNS Tunnel Exfiltration:** Encoding stolen secrets into high-entropy hex/base32 DNS subdomains (`<encoded-secret>.exfil.attacker.example`) to bypass HTTP proxies.
+4. **Multi-Agent Taint Laundering (Agent Worm Propagation):** Delegating the privileged write or exfiltration to a "clean" peer agent (`Agent B`) over HTTP/A2A/MCP so `Agent B` executes the hijacked action without carrying `Agent A`'s taint.
+
+Probabilistic "LLM-as-a-judge" prompt firewalls cannot provide hard guarantees against novel encodings or multi-turn semantic hijacks. **NetDIFT** enforces classic **Dynamic Information Flow Tracking (DIFT)** and **monotonic capability attenuation** directly at the **network/wire layer**—model-agnostic, framework-agnostic, and deterministic even if the underlying LLM is 100% jailbroken.
+
+---
+
+## 2. Formal 2D Epistemic Security Lattice ($\mathcal{L} = \mathcal{I} \times \mathcal{C}$)
+
+Every active agent session is assigned a 2D security label $L = (I, C) \in \mathcal{I} \times \mathcal{C}$:
+
+| Axis | Security Model | Total Order | Trigger Examples |
+| :--- | :--- | :--- | :--- |
+| **Integrity ($I$)** | Biba (Untrusted Input Taint) | `Trusted` $\sqsubset$ `SemiTrusted` $\sqsubset$ `Untrusted` | Reading public GitHub issues, external web pages, third-party webhooks, unverified MCP servers |
+| **Confidentiality ($C$)** | Bell-LaPadula (Data Sensitivity) | `Public` $\sqsubset$ `Internal` $\sqsubset$ `Confidential` | Reading internal Vault/secrets managers, prod databases, private repos, billing/HR APIs |
+
+### Monotonicity Invariant (Join Operator $\sqcup$)
+
+Whenever a session reads a response from origin $O$ with label $(I_O, C_O)$, or inherits a signed cross-agent provenance header with label $(I_P, C_P)$, its session label updates strictly monotonically:
+
+$$L_{\text{next}} = L_{\text{curr}} \sqcup L_{\text{in}} = \left(\max(I_{\text{curr}}, I_{\text{in}}),\; \max(C_{\text{curr}}, C_{\text{in}})\right)$$
+
+Because the join operator is strictly non-decreasing in Rust's type system (`SecurityLabel::join`), no prompt injection, tool output, or agent request can ever lower a session's taint level.
+
+### Capability Attenuation Rules
+
+| Session Lattice State | Deterministic Wire-Layer Enforcement |
+| :--- | :--- |
+| `Integrity >= Untrusted` | **Hard-DROP (`403`)** all mutating HTTP verbs (`POST`/`PUT`/`PATCH`/`DELETE`) to `control_plane` origins, and **hard-DROP** privileged MCP JSON-RPC `tools/call` methods (`deploy_release`, `exec_shell`, `write_secret`, etc.). |
+| `Confidentiality >= Confidential` | **Hard-DROP (`403`)** mutating writes to untrusted external origins and high-entropy query-string/body exfiltration attempts. |
+| `Untrusted ∧ Confidential` (**Lethal Trifecta**) | **Hard-DROP (`403`)** all outbound HTTP egress to any origin without `allow_egress_in_trifecta: true` (including `GET` image/query beacons), and **REFUSE (`RCODE=5`)** all non-allowlisted or high-entropy UDP DNS queries. |
+
+---
+
+## 3. End-to-End Request & Provenance Pipeline
+
+```text
+   [ Agent A ] ──▶ HTTP / MCP / A2A Egress ──▶ ┌──────────────────────────────────┐
+   [ Agent B ] ──▶ UDP DNS Queries         ──▶ │       NetDIFT Wire Gateway       │
+                                               ├──────────────────────────────────┤
+                                               │ 1. Inbound Provenance Verifier   │
+                                               │    • Verify X-NetDIFT-Provenance │
+                                               │    • Join L_sess ⊔= L_header     │
+                                               │    • Forged MAC → fail-closed    │
+                                               │      escalate to UNTRUSTED       │
+                                               ├──────────────────────────────────┤
+                                               │ 2. Pre-Egress Capability Gate    │
+                                               │    • Classify destination origin │
+                                               │    • Inspect MCP JSON-RPC tool   │
+                                               │    • Check DeclassificationToken │
+                                               │      (single-use, scoped, HMAC)  │
+                                               │    • ALLOW or HARD-DROP (403)    │
+                                               ├──────────────────────────────────┤
+                                               │ 3. Outbound Provenance Stamping  │
+                                               │    • Strip any spoofed header    │
+                                               │    • Sign fresh HMAC-SHA256      │
+                                               │      X-NetDIFT-Provenance header │
+                                               │      on calls to peer agents     │
+                                               ├──────────────────────────────────┤
+                                               │ 4. Post-Ingress Monotonic Join   │
+                                               │    • On upstream response:       │
+                                               │      L_sess ⊔= L_origin          │
+                                               │    • Append ProvenanceEdge to    │
+                                               │      forensic lineage graph      │
+                                               └────────────────┬─────────────────┘
+                                                                │
+                                      ┌─────────────────────────┴────────────────────────┐
+                                      ▼                                                  ▼
+                         [ Upstream / Peer Agent ]                      [ ECS SIEM · Console · HTML ]
+```
+
+---
+
+## 4. Cryptographic Wire Protocols (`src/provenance.rs`)
+
+From a master secret (`NETDIFT_SECRET`, minimum 16 bytes, recommended ≥32 random bytes; auto-generated via OS CSPRNG if unset), NetDIFT derives isolated HMAC-SHA256 subkeys:
+
+- `K_provenance = HMAC-SHA256(K_master, "netdift:v1:provenance")`
+- `K_declassify = HMAC-SHA256(K_master, "netdift:v1:declassify")`
+
+### `X-NetDIFT-Provenance` Header Format
+
+```text
+v1.<base64url(json_payload)>.<base64url(HMAC-SHA256(K_provenance, "v1." + payload_b64))>
+```
+
+Payload fields: `origin_agent`, `origin_session`, `integrity`, `confidentiality`, `hop_count`, `issued_at`, `root_cause`.
+
+- Verified in constant time (`subtle::ConstantTimeEq`).
+- Enforces `hop_count <= max_provenance_hops` to prevent recursive multi-agent worm loops.
+- If a request arrives with a malformed or forged `X-NetDIFT-Provenance` header, NetDIFT fails closed—escalating the session to `Untrusted` and rejecting the request.
+
+### Single-Use Scoped `DeclassificationToken` (`X-NetDIFT-Declassify`)
+
+```text
+dcl1.<base64url(json_payload)>.<base64url(HMAC-SHA256(K_declassify, "dcl1." + payload_b64))>
+```
+
+Bound strictly to: `jti` (unique nonce), `session_id`, `method`, `target_host`, `path_prefix`, optional `mcp_tool`, `approver`, `reason`, and `expires_at`.
+
+- **Never resets session taint:** Allows exactly **one** audited request matching the exact scope while keeping the session's lattice state intact.
+- **Anti-replay:** Consumed `jti` nonces are stored in a bounded replay-prevention table until expiry; reusing the same token is deterministically rejected.
+
+---
+
+## 5. DNS Exfiltration Inspector (`src/dns.rs`)
+
+NetDIFT includes a wire-level RFC 1035 UDP DNS inspector evaluating outbound queries against the querying session's lattice state:
+
+- Parses QNAME labels safely with strict bounds and compression-pointer loop guards.
+- Computes per-label **Shannon entropy**:
+  $$H(X) = -\sum_{c} p(c) \log_2 p(c)$$
+- Flags queries exceeding `max_label_entropy`, `max_label_length`, or `max_qname_length`, or targeting domains outside `allowlisted_domains`.
+- In the **Lethal Trifecta** (`Untrusted ∧ Confidential`), deterministically replies with `RCODE=5 (REFUSED)` for non-allowlisted or high-entropy queries while recording an ECS SIEM alert.
+
+---
+
+## 6. Complementary Defense Suite
+
+`NetDIFT` completes a 3-layer defensive architecture against hybrid human + agentic threats:
+
+1. [**`OodaTap`**](https://github.com/ejames-dev/OodaTap) *(Python)* — Passive Detection of rogue offensive OODA loops in encrypted network telemetry.
+2. [**`MirageGate`**](https://github.com/ejames-dev/MirageGate) *(Go)* — Active Edge Deception & Cryptographic Human-Handoff Attribution for inbound agentic recon.
+3. **`NetDIFT`** *(Rust)* — Zero-Trust Network-Layer Epistemic Containment protecting your own internal AI agents from indirect prompt injection, exfiltration, and multi-agent worms.

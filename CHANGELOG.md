@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to **NetDIFT** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-11-28
+
+### Added
+- **2D Epistemic Security Lattice (`src/lattice.rs`):** Formal `Integrity × Confidentiality` lattice (`Trusted ⊏ SemiTrusted ⊏ Untrusted` × `Public ⊏ Internal ⊏ Confidential`) with compile-time monotonic join (`⊔`), Lethal Trifecta detection, and causal provenance-edge tracking.
+- **Declarative Policy & Origin Engine (`src/policy.rs`, `src/yamlmini.rs`, `src/evaluator.rs`):** Strictly validated YAML/JSON policy (`#[serde(deny_unknown_fields)]`) enforcing Biba control-plane write blocks, fail-closed MCP JSON-RPC 2.0 `tools/call` inspection, Lethal Trifecta outbound egress lockdowns, and URL query-string exfiltration detection.
+- **Cross-Agent Provenance & Human Declassification (`src/provenance.rs`, `src/store.rs`):** Domain-separated RustCrypto HMAC-SHA256 `X-NetDIFT-Provenance` headers for multi-agent worm containment (with max-hop limits and fail-closed tamper escalation) plus single-use, nonce-tracked, strictly scoped `DeclassificationToken` checkpoints (`X-NetDIFT-Declassify`) that never reset session taint.
+- **Wire-Protocol HTTP/MCP/A2A Proxy & UDP DNS Inspector (`src/proxy.rs`, `src/dns.rs`):** Bounded multi-threaded HTTP/1.1 forward proxy with header sanitization and automatic provenance stamping/inheritance, paired with an RFC 1035 UDP DNS inspector blocking high-entropy subdomain tunneling and non-allowlisted Lethal Trifecta DNS egress (`RCODE=5 REFUSED`).
+- **Forensics, ECS SIEM & Live Console (`src/report.rs`):** Elastic Common Schema (`ECS v8.11.0`) JSONL writer (`0600` permissions), zero-CDN standalone dark-mode HTML forensic report with inline SVG containment visualization, and hardened loopback Admin Web Console (`127.0.0.1:8091`) with CSP, DNS-rebinding Host validation, provenance verifier, and live declassification minter.
+- **Red-Team Demo, Benchmark & CLI (`src/demo.rs`, `src/bench.rs`, `src/main.rs`):** Reproducible 8-step live poisoned-PR + DNS-tunnel + multi-agent taint-laundering containment demo and 5-scenario benchmark harness (`0.0%` clean-agent FPR, `100.0%` containment recall).
