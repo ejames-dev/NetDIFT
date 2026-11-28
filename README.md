@@ -54,6 +54,20 @@ For the formal lattice laws, cryptographic header specifications, and threat mod
 
 ## Quickstart
 
+### Pre-built binaries
+
+Download a release archive for Linux (static musl, `x86_64`/`aarch64`), macOS (`x86_64`/`arm64`),
+or Windows (`x86_64`) from [GitHub Releases](https://github.com/ejames-dev/NetDIFT/releases), then
+verify it:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+tar -xzf netdift-v0.1.0-x86_64-unknown-linux-musl.tar.gz
+./netdift-v0.1.0-x86_64-unknown-linux-musl/netdift demo
+```
+
+### Build from source
+
 Requires **Rust (stable, Edition 2021)**.
 
 ```bash
