@@ -1,0 +1,12 @@
+{
+  "name": "netdift-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dry-run": "cf deploy public --dry-run",
+    "deploy": "cf deploy public"
+  },
+  "devDependencies": {
+    "cf": "^1.0.0-rc.6"
+  }
+}

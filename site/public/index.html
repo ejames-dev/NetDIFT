@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NetDIFT — Network-Layer DIFT &amp; Monotonic Capability Gateway for AI Agents</title>
+  <meta name="description" content="Deterministic zero-LLM Rust gateway enforcing 2D epistemic security lattices, MCP/HTTP/A2A taint tracking, UDP DNS entropy guards, and single-use human declassification.">
+  <style>
+    :root {
+      --bg: #070b14;
+      --surface: #0f172a;
+      --surface-2: #111c33;
+      --border: #1e293b;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #f97316;
+      --cyan: #38bdf8;
+      --green: #10b981;
+      --red: #f43f5e;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at top center, #25130c 0%, var(--bg) 52%);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.6;
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 20px 72px; }
+    nav {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; flex-wrap: wrap; padding-bottom: 24px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.05rem; color: #f8fafc; }
+    .tag {
+      font-family: var(--mono); font-size: 0.75rem; padding: 2px 8px;
+      border-radius: 999px; border: 1px solid #5c2d16; background: #29130a; color: #fb923c;
+    }
+    .nav-links { display: flex; gap: 18px; flex-wrap: wrap; font-size: 0.9rem; }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: #f8fafc; text-decoration: none; }
+    .hero { padding: 48px 0 32px; }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-family: var(--mono); font-size: 0.78rem; color: #fb923c;
+      background: rgba(249, 115, 22, 0.12); border: 1px solid rgba(249, 115, 22, 0.35);
+      padding: 4px 12px; border-radius: 999px; margin-bottom: 16px;
+    }
+    h1 { font-size: clamp(2rem, 4.5vw, 3.1rem); line-height: 1.12; margin: 0 0 16px; letter-spacing: -0.02em; color: #f8fafc; }
+    .lede { font-size: 1.12rem; color: var(--muted); max-width: 790px; margin: 0 0 28px; }
+    .cta-row { display: flex; gap: 12px; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 11px 18px; border-radius: 10px; font-weight: 600; font-size: 0.94rem;
+      border: 1px solid var(--border); background: var(--surface); color: #f8fafc;
+    }
+    .btn:hover { text-decoration: none; border-color: #fb923c; }
+    .btn-primary {
+      background: linear-gradient(135deg, #ea580c, #dc2626);
+      border-color: #fb923c; color: #fff;
+    }
+    .btn-primary:hover { filter: brightness(1.08); }
+    .kpis {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 14px; margin: 32px 0;
+    }
+    .kpi {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 18px;
+    }
+    .kpi-val { font-family: var(--mono); font-size: 1.6rem; font-weight: 700; color: #f8fafc; }
+    .kpi-val.green { color: var(--green); }
+    .kpi-val.orange { color: #fb923c; }
+    .kpi-label { font-size: 0.84rem; color: var(--muted); margin-top: 4px; }
+    .diagram-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 18px; margin: 28px 0;
+    }
+    .diagram-card img { width: 100%; height: auto; display: block; border-radius: 8px; }
+    .diagram-cap { font-size: 0.84rem; color: var(--muted); margin-top: 10px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+    h2 { font-size: 1.45rem; margin: 44px 0 16px; color: #f8fafc; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 20px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 1.05rem; color: #f8fafc; }
+    .card p { margin: 0; font-size: 0.92rem; color: var(--muted); }
+    pre {
+      background: #040811; border: 1px solid var(--border); border-radius: 12px;
+      padding: 18px; overflow-x: auto; font-family: var(--mono); font-size: 0.86rem; color: #cbd5e1;
+    }
+    .suite {
+      margin-top: 44px; padding: 22px; border-radius: 14px;
+      background: linear-gradient(135deg, rgba(249, 115, 22, 0.08), rgba(56, 189, 248, 0.08));
+      border: 1px solid #5c2d16;
+    }
+    .suite-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin-top: 14px; }
+    .suite-item { background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .suite-item strong { color: #f8fafc; display: block; margin-bottom: 4px; }
+    footer {
+      margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--border);
+      font-size: 0.85rem; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav>
+      <div class="brand">
+        <span>NetDIFT</span>
+        <span class="tag">v0.1.0</span>
+        <span class="tag">Rust · Stable</span>
+      </div>
+      <div class="nav-links">
+        <a href="/demo-report.html">Live Forensic Report</a>
+        <a href="https://github.com/ejames-dev/NetDIFT">GitHub</a>
+        <a href="https://github.com/ejames-dev/NetDIFT/releases/tag/v0.1.0">Releases</a>
+        <a href="https://oodatap.evanjames010101.workers.dev">OodaTap</a>
+        <a href="https://miragegate.evanjames010101.workers.dev">MirageGate</a>
+      </div>
+    </nav>
+
+    <section class="hero">
+      <div class="eyebrow">Layer 3 · Deterministic Information-Flow Containment</div>
+      <h1>Once an AI agent reads untrusted or secret data, its capabilities can only shrink.</h1>
+      <p class="lede">
+        <strong>NetDIFT</strong> is a zero-LLM Rust gateway implementing network-layer Dynamic Information Flow
+        Tracking (DIFT) over HTTP, MCP JSON-RPC, A2A delegation, and UDP DNS. Prompt injection cannot re-escalate
+        capabilities—the only release valve is a single-use, strictly scoped human declassification token.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="/demo-report.html">Inspect 8-Step Red-Team Forensic Report →</a>
+        <a class="btn" href="https://github.com/ejames-dev/NetDIFT/releases/tag/v0.1.0">Download Binaries (v0.1.0)</a>
+        <a class="btn" href="https://github.com/ejames-dev/NetDIFT">View Source on GitHub</a>
+      </div>
+    </section>
+
+    <section class="kpis" aria-label="Benchmark metrics">
+      <div class="kpi"><div class="kpi-val orange">~5.9 µs</div><div class="kpi-label">Mean Wire Overhead</div></div>
+      <div class="kpi"><div class="kpi-val green">100.0%</div><div class="kpi-label">Attack Containment Recall</div></div>
+      <div class="kpi"><div class="kpi-val green">0.0%</div><div class="kpi-label">Clean-Agent FPR</div></div>
+      <div class="kpi"><div class="kpi-val green">$0.00</div><div class="kpi-label">LLM Judge Spend</div></div>
+    </section>
+
+    <section class="diagram-card">
+      <img src="/architecture_preview.svg" alt="NetDIFT Lattice and Wire Enforcement Architecture">
+      <div class="diagram-cap">
+        <span>2D Epistemic Lattice (Biba × Bell-LaPadula) enforced across HTTP/MCP/A2A proxy and UDP DNS entropy guard.</span>
+        <a href="/demo-report.html">Open full zero-CDN forensic report →</a>
+      </div>
+    </section>
+
+    <h2>Enforcement Primitives</h2>
+    <div class="grid-2">
+      <div class="card">
+        <h3>2D Epistemic Product Lattice</h3>
+        <p>Monotonic join (<code>⊔</code>) over <code>(Trusted ⊏ SemiTrusted ⊏ Untrusted) × (Public ⊏ Internal ⊏ Confidential)</code> detects the Lethal Trifecta automatically and blocks unauthorized control-plane writes and exfiltration.</p>
+      </div>
+      <div class="card">
+        <h3>Fail-Closed MCP &amp; HTTP Wire Proxy</h3>
+        <p>Inspects MCP JSON-RPC 2.0 single &amp; batch calls, rejects encoded/malformed payloads, enforces SSRF blocks on external origins, and stops CL/TE smuggling and Slowloris attacks.</p>
+      </div>
+      <div class="card">
+        <h3>Cross-Agent Worm Provenance &amp; 1× Declassify</h3>
+        <p>Stamps bidirectional HMAC-SHA256 <code>X-NetDIFT-Provenance</code> headers across A2A delegation to stop taint laundering, paired with nonce-tracked single-use <code>X-NetDIFT-Declassify</code> approvals.</p>
+      </div>
+      <div class="card">
+        <h3>RFC 1035 UDP DNS Entropy Guard</h3>
+        <p>Tracks high-water session taint across active HTTP sessions and returns <code>RCODE=5 REFUSED</code> on high-entropy or multi-label covert DNS tunneling and non-allowlisted Lethal Trifecta egress.</p>
+      </div>
+    </div>
+
+    <h2>Quickstart</h2>
+    <pre><code>git clone https://github.com/ejames-dev/NetDIFT.git
+cd NetDIFT
+
+# Run the live 8-step red-team containment demo + loopback Admin Web Console (127.0.0.1:8091)
+cargo run --release -- demo --keep-alive
+
+# Run the reproducible 5-cohort containment &amp; wire-latency benchmark
+cargo run --release -- bench --sessions 10</code></pre>
+
+    <section class="suite">
+      <strong style="font-size:1.05rem;color:#f8fafc;">3-Layer Defensive AI-Security Suite</strong>
+      <div class="suite-grid">
+        <div class="suite-item">
+          <strong><a href="https://oodatap.evanjames010101.workers.dev">OodaTap (Python) →</a></strong>
+          <span style="color:var(--muted);font-size:0.88rem;">Passive TLS-free detection of autonomous &amp; hybrid human+agentic OODA loops.</span>
+        </div>
+        <div class="suite-item">
+          <strong><a href="https://miragegate.evanjames010101.workers.dev">MirageGate (Go) →</a></strong>
+          <span style="color:var(--muted);font-size:0.88rem;">Zero-LLM OpenAPI near-miss tarpit &amp; HMAC-SHA256 human-handoff attribution proxy.</span>
+        </div>
+        <div class="suite-item">
+          <strong>NetDIFT (Rust) — You are here</strong>
+          <span style="color:var(--muted);font-size:0.88rem;">Network-layer DIFT lattice &amp; monotonic capability-attenuation gateway for internal AI agents.</span>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <span>MIT License · Built by <a href="https://github.com/ejames-dev">ejames-dev</a></span>
+      <span>Deployed on Cloudflare Workers Static Assets</span>
+    </footer>
+  </div>
+</body>
+</html>
