@@ -4,7 +4,7 @@
 [![Rust 1.85+](https://img.shields.io/badge/rust-stable%20(2021)-f97316.svg)](Cargo.toml)
 [![Zero LLM Judge](https://img.shields.io/badge/LLM--as--a--judge-%240.00-10b981.svg)](docs/ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981.svg)](LICENSE)
-
+[![M8ven Score](https://m8ven.ai/badge/mcp/ejames-dev-netdift-xxejjk?v=27db82fd9652341f2ae03ce5b8a864a0)](https://m8ven.ai/mcp/ejames-dev-netdift-xxejjk?s=readme)
 > **Deterministic network-layer Dynamic Information Flow Tracking (DIFT) & monotonic capability-attenuation gateway for AI agents.**
 
 When organizations deploy internal AI agents (coding, SRE/DevOps, triage, MCP-connected research agents), attackers don't need to hack your model weights—they hijack your trusted agents via **indirect prompt injection** hidden in public GitHub issues, external web pages, support tickets, or compromised MCP servers, turning your own agent into an **automated insider pivot** (secret exfiltration, lateral CI/CD & MCP writes, DNS tunneling, or multi-agent worm propagation).
