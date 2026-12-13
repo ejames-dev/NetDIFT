@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Parser fuzzing (`fuzz/`, `.github/workflows/fuzz.yml`):** `cargo-fuzz` targets for the HTTP/1.1 request and response parsers, DNS query parser and guard, `yamlmini` policy loader, MCP body inspection, and provenance/declassification header verification, with seed corpora and a CI job. A new `fuzzing` cargo feature exposes the HTTP parser entry points, which now read from a generic deadline-aware stream instead of `TcpStream` directly.
+
 ### Security
 - **Client-bound session taint (`src/store.rs`, `src/proxy.rs`):** `netdift serve` now binds every session to a monotonic per-client taint floor keyed by source address (loopback collapsed to one key, IPv6 keyed by `/64`). Previously a hijacked agent could shed its label by sending a fresh `X-NetDIFT-Session` value. Disable with `--no-client-binding`. Library callers opt in with `ProxyOptions::bind_client_taint`, which defaults to `false`.
 - **Per-client DNS (`src/dns.rs`):** With client binding enabled, the UDP DNS guard judges each query against the querying client's floor instead of the gateway-wide high-water mark, and falls back to the high-water mark for clients it has not seen. Added `evaluate_dns_query_from_client` and `spawn_dns_server_per_client`.
