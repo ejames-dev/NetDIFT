@@ -6,6 +6,7 @@ pub mod demo;
 pub mod dns;
 pub mod evaluator;
 pub mod lattice;
+pub mod otlp;
 pub mod policy;
 pub mod provenance;
 pub mod proxy;
