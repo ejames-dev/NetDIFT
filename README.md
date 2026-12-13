@@ -110,7 +110,7 @@ NETDIFT_SECRET="..." ./target/release/netdift verify-provenance "v1.<payload>.<m
 | Command | Purpose |
 | :--- | :--- |
 | `netdift demo` | Runs a self-contained 8-step red-team simulation over real local TCP & UDP sockets proving deterministic containment of HTTP exfil, CI/CD & MCP pivots, DNS tunneling, and cross-agent worm laundering, plus single-use human declassification and replay blocking. |
-| `netdift serve` | Starts the bounded HTTP/MCP/A2A wire proxy (`127.0.0.1:8090`), UDP DNS entropy guard (`127.0.0.1:5353`), and authenticated loopback Admin Web Console (`127.0.0.1:8091`) with optional live `--ecs-out` SIEM stream. Sessions are bound to a per-client taint floor by default (`--no-client-binding` to disable). |
+| `netdift serve` | Starts the bounded HTTP/MCP/A2A wire proxy (`127.0.0.1:8090`), UDP DNS entropy guard (`127.0.0.1:5353`), and authenticated loopback Admin Web Console (`127.0.0.1:8091`) with optional live `--ecs-out` SIEM stream and `--otlp-endpoint` OpenTelemetry span export (OTLP/HTTP JSON, plain `http://` only; point it at a local OpenTelemetry Collector). Sessions are bound to a per-client taint floor by default (`--no-client-binding` to disable). |
 | `netdift bench` | Evaluates Clean-Agent False-Positive Rate, Attack Containment Recall, and Wire Overhead (µs) across 5 labeled security cohorts. |
 | `netdift declassify` | Mints a single-use, HMAC-signed, tightly scoped `X-NetDIFT-Declassify` checkpoint without resetting session taint. |
 | `netdift verify-provenance` | Verifies and decodes an `X-NetDIFT-Provenance` cross-agent taint header offline in constant time. |
@@ -166,7 +166,7 @@ cargo test --all-targets
 - [x] Per-client DNS session mapping instead of a single gateway-wide high-water mark
 - [ ] `cargo-fuzz` targets for the HTTP/1.1, RFC 1035 DNS, and `yamlmini` policy parsers, run in CI
 - [ ] Pluggable `SessionStore` backend trait (in-memory remains the default)
-- [ ] OpenTelemetry (`OTLP`/HTTP) span export alongside Elastic Common Schema (`ECS v8.11.0`) JSONL
+- [x] OpenTelemetry (`OTLP`/HTTP) span export alongside Elastic Common Schema (`ECS v8.11.0`) JSONL
 
 ### v0.3.0: HTTPS and scale-out
 - [ ] Optional TLS MITM / CONNECT inspection mode with explicit enterprise CA pinning for HTTPS egress (today `CONNECT` and `https://` proxy targets are rejected with `501`)

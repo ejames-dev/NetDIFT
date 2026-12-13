@@ -7,6 +7,7 @@ use netdift::bench::run_benchmark;
 use netdift::demo::{run_demo, DemoOptions};
 use netdift::dns::{spawn_dns_server, spawn_dns_server_per_client};
 use netdift::evaluator::Evaluator;
+use netdift::otlp::OtlpExporter;
 use netdift::policy::PolicyConfig;
 use netdift::provenance::ProvenanceCodec;
 use netdift::proxy::{spawn_proxy_server, ProxyOptions};
@@ -55,6 +56,10 @@ enum Commands {
         /// Optional path to append Elastic Common Schema v8.11.0 JSONL audit logs
         #[arg(long)]
         ecs_out: Option<PathBuf>,
+        /// Optional OTLP/HTTP traces endpoint to export audit events as OpenTelemetry spans
+        /// (for example http://127.0.0.1:4318/v1/traces)
+        #[arg(long)]
+        otlp_endpoint: Option<String>,
         /// Lock all HTTP proxy requests to a single session ID (recommended for single-agent sidecars)
         #[arg(long)]
         lock_session: bool,
@@ -145,6 +150,7 @@ fn main() {
             dns_listen,
             admin_listen,
             ecs_out,
+            otlp_endpoint,
             lock_session,
             no_client_binding,
             allow_non_loopback,
@@ -154,6 +160,7 @@ fn main() {
             dns_listen,
             admin_listen,
             ecs_out,
+            otlp_endpoint,
             lock_session,
             !no_client_binding,
             allow_non_loopback,
@@ -258,6 +265,7 @@ fn cmd_serve(
     dns_listen: Option<String>,
     admin_listen: Option<String>,
     ecs_out: Option<PathBuf>,
+    otlp_endpoint: Option<String>,
     lock_session: bool,
     bind_client_taint: bool,
     allow_non_loopback: bool,
@@ -277,6 +285,9 @@ fn cmd_serve(
     }
     if let Some(e) = ecs_out {
         cfg.telemetry.ecs_output_path = e.to_string_lossy().to_string();
+    }
+    if let Some(o) = otlp_endpoint {
+        cfg.telemetry.otlp_endpoint = o;
     }
     cfg.validate()?;
 
@@ -323,6 +334,16 @@ fn cmd_serve(
                 eprintln!("warning: failed to write ECS event: {e}");
             }
         });
+    }
+
+    if !policy.telemetry.otlp_endpoint.is_empty() {
+        let exporter = Arc::new(OtlpExporter::spawn(&policy.telemetry.otlp_endpoint)?);
+        println!(
+            "NetDIFT exporting OTLP spans to {}",
+            policy.telemetry.otlp_endpoint
+        );
+        let x = Arc::clone(&exporter);
+        store.on_event(move |ev| x.export(ev));
     }
 
     let evaluator = Arc::new(Evaluator::new(

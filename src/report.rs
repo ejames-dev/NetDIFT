@@ -51,7 +51,7 @@ const CSP_CONSOLE_HTML: &str =
 // 1. ECS v8.11.0 SIEM JSONL Exporter
 // ============================================================================
 
-fn protocol_as_str(proto: ProtocolKind) -> &'static str {
+pub(crate) fn protocol_as_str(proto: ProtocolKind) -> &'static str {
     match proto {
         ProtocolKind::Http => "http",
         ProtocolKind::Mcp => "mcp",
@@ -60,7 +60,7 @@ fn protocol_as_str(proto: ProtocolKind) -> &'static str {
     }
 }
 
-fn verdict_as_str(verdict: Verdict) -> &'static str {
+pub(crate) fn verdict_as_str(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Allow => "allow",
         Verdict::Block => "block",
