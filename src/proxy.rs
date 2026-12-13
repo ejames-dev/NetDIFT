@@ -573,17 +573,25 @@ fn write_blocked_response(
     let _ = client.flush();
 }
 
-fn apply_read_deadline(stream: &TcpStream, deadline: Instant) -> Result<(), String> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err("I/O deadline exceeded".to_string());
-    }
-    let _ = stream.set_read_timeout(Some(remaining));
-    Ok(())
+/// A readable stream whose next read can be bounded by an absolute deadline.
+/// Implemented for `TcpStream`; the fuzzing harness supplies an in-memory stream.
+trait DeadlineStream: Read {
+    fn apply_deadline(&mut self, deadline: Instant) -> Result<(), String>;
 }
 
-fn read_and_parse_request(
-    stream: &mut TcpStream,
+impl DeadlineStream for TcpStream {
+    fn apply_deadline(&mut self, deadline: Instant) -> Result<(), String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("I/O deadline exceeded".to_string());
+        }
+        let _ = self.set_read_timeout(Some(remaining));
+        Ok(())
+    }
+}
+
+fn read_and_parse_request<S: DeadlineStream>(
+    stream: &mut S,
     deadline: Instant,
 ) -> Result<ParsedRequest, ParseError> {
     let mut buf = Vec::with_capacity(4096);
@@ -598,7 +606,7 @@ fn read_and_parse_request(
                 "HTTP headers exceed {MAX_HEADER_BYTES} byte limit"
             )));
         }
-        if let Err(msg) = apply_read_deadline(stream, deadline) {
+        if let Err(msg) = stream.apply_deadline(deadline) {
             return Err(ParseError::RequestTimeout(msg));
         }
         match stream.read(&mut tmp) {
@@ -982,8 +990,8 @@ fn format_host_header(host: &str, port: u16, default_port: u16) -> String {
     }
 }
 
-fn read_exact_body(
-    stream: &mut TcpStream,
+fn read_exact_body<S: DeadlineStream>(
+    stream: &mut S,
     mut body: Vec<u8>,
     expected_len: usize,
     deadline: Instant,
@@ -994,7 +1002,7 @@ fn read_exact_body(
     }
     let mut tmp = [0u8; 8192];
     while body.len() < expected_len {
-        if let Err(msg) = apply_read_deadline(stream, deadline) {
+        if let Err(msg) = stream.apply_deadline(deadline) {
             return Err(ParseError::RequestTimeout(msg));
         }
         let need = (expected_len - body.len()).min(tmp.len());
@@ -1023,22 +1031,22 @@ fn read_exact_body(
     Ok(body)
 }
 
-fn read_chunked_request_body(
-    stream: &mut TcpStream,
+fn read_chunked_request_body<S: DeadlineStream>(
+    stream: &mut S,
     initial: Vec<u8>,
     deadline: Instant,
 ) -> Result<Vec<u8>, ParseError> {
-    struct ChunkReader<'a> {
-        stream: &'a mut TcpStream,
+    struct ChunkReader<'a, S> {
+        stream: &'a mut S,
         buf: Vec<u8>,
         pos: usize,
         wire_bytes: usize,
         deadline: Instant,
     }
 
-    impl<'a> ChunkReader<'a> {
+    impl<S: DeadlineStream> ChunkReader<'_, S> {
         fn fill_more(&mut self) -> Result<usize, ParseError> {
-            if let Err(msg) = apply_read_deadline(self.stream, self.deadline) {
+            if let Err(msg) = self.stream.apply_deadline(self.deadline) {
                 return Err(ParseError::RequestTimeout(msg));
             }
             let mut tmp = [0u8; 4096];
@@ -1375,8 +1383,8 @@ fn connect_upstream(
     )))
 }
 
-fn read_upstream_response(
-    upstream: &mut TcpStream,
+fn read_upstream_response<S: DeadlineStream>(
+    upstream: &mut S,
     req_method: &str,
     deadline: Instant,
 ) -> Result<Vec<u8>, String> {
@@ -1392,7 +1400,7 @@ fn read_upstream_response(
                 "upstream response headers exceed {MAX_HEADER_BYTES} byte limit"
             ));
         }
-        apply_read_deadline(upstream, deadline)?;
+        upstream.apply_deadline(deadline)?;
         match upstream.read(&mut tmp) {
             Ok(0) => {
                 return Err("upstream closed connection before completing HTTP headers".to_string());
@@ -1476,7 +1484,7 @@ fn read_upstream_response(
                     "upstream chunked response exceeds {MAX_RESPONSE_BYTES} byte limit"
                 ));
             }
-            apply_read_deadline(upstream, deadline)?;
+            upstream.apply_deadline(deadline)?;
             match upstream.read(&mut tmp) {
                 Ok(0) => {
                     return Err(
@@ -1506,7 +1514,7 @@ fn read_upstream_response(
             ));
         }
         while buf.len() < total {
-            apply_read_deadline(upstream, deadline)?;
+            upstream.apply_deadline(deadline)?;
             let need = (total - buf.len()).min(tmp.len());
             match upstream.read(&mut tmp[..need]) {
                 Ok(0) => {
@@ -1522,7 +1530,7 @@ fn read_upstream_response(
         Ok(buf)
     } else {
         loop {
-            apply_read_deadline(upstream, deadline)?;
+            upstream.apply_deadline(deadline)?;
             match upstream.read(&mut tmp) {
                 Ok(0) => return Ok(buf),
                 Ok(n) => {
@@ -1686,6 +1694,52 @@ fn sanitize_header_value(val: &str) -> String {
         .collect()
 }
 
+/// Entry points for `cargo fuzz` targets. Not a stable API.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::*;
+
+    struct SliceStream<'a>(&'a [u8]);
+
+    impl Read for SliceStream<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl DeadlineStream for SliceStream<'_> {
+        fn apply_deadline(&mut self, _deadline: Instant) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn far_deadline() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
+    /// Parse `data` as a client request and, if accepted, rebuild the upstream request.
+    pub fn parse_request(data: &[u8]) {
+        let Ok(req) = read_and_parse_request(&mut SliceStream(data), far_deadline()) else {
+            return;
+        };
+        assert!(req.body.len() <= MAX_BODY_BYTES);
+        assert!(req.headers.len() <= MAX_HEADER_COUNT);
+        assert!(!req.target_host.is_empty());
+        let _ = build_upstream_request(&req, Some("v1.fuzz.mac"));
+    }
+
+    /// Parse `data` as an upstream response to `method` and run the response rewriters.
+    pub fn parse_response(method: &str, data: &[u8]) {
+        let _ = chunked_body_complete(data);
+        let Ok(raw) = read_upstream_response(&mut SliceStream(data), method, far_deadline()) else {
+            return;
+        };
+        assert!(raw.len() <= MAX_RESPONSE_BYTES.max(data.len()));
+        let _ = extract_response_provenance_header(&raw);
+        let _ = rewrite_response_verdict_header(&raw, "allowed");
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

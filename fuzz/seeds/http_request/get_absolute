@@ -1,0 +1,4 @@
+GET http://vault.internal/v1/secrets HTTP/1.1
+Host: vault.internal
+X-NetDIFT-Session: s
+

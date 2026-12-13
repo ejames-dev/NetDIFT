@@ -151,6 +151,19 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
+### Fuzzing
+
+The `fuzz/` crate holds [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) targets for the HTTP/1.1 request and response parsers, the RFC 1035 DNS parser and guard, the `yamlmini` policy loader, MCP JSON-RPC body inspection, and the provenance/declassification header verifiers. They need a nightly toolchain:
+
+```bash
+rustup toolchain install nightly
+cargo install cargo-fuzz --locked
+cd fuzz && cargo +nightly fuzz list
+cargo +nightly fuzz run http_request corpus/http_request seeds/http_request -- -max_total_time=60
+```
+
+CI runs every target for 2 minutes on each push and pull request, and for 30 minutes weekly.
+
 ## Complementary 3-Layer Defense Suite
 
 `NetDIFT` completes a 3-project defensive suite targeting hybrid human + agentic threats:
@@ -164,7 +177,7 @@ cargo test --all-targets
 ### v0.2.0: Close containment gaps
 - [x] Bind session taint to the client so a hijacked agent cannot shed its label by rotating `X-NetDIFT-Session`
 - [x] Per-client DNS session mapping instead of a single gateway-wide high-water mark
-- [ ] `cargo-fuzz` targets for the HTTP/1.1, RFC 1035 DNS, and `yamlmini` policy parsers, run in CI
+- [x] `cargo-fuzz` targets for the HTTP/1.1, RFC 1035 DNS, and `yamlmini` policy parsers, run in CI
 - [x] Pluggable `SessionStore` backend trait (in-memory remains the default)
 - [ ] OpenTelemetry (`OTLP`/HTTP) span export alongside Elastic Common Schema (`ECS v8.11.0`) JSONL
 
