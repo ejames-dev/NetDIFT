@@ -5,7 +5,7 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use netdift::bench::run_benchmark;
 use netdift::demo::{run_demo, DemoOptions};
-use netdift::dns::spawn_dns_server;
+use netdift::dns::{spawn_dns_server, spawn_dns_server_per_client};
 use netdift::evaluator::Evaluator;
 use netdift::policy::PolicyConfig;
 use netdift::provenance::ProvenanceCodec;
@@ -58,6 +58,10 @@ enum Commands {
         /// Lock all HTTP proxy requests to a single session ID (recommended for single-agent sidecars)
         #[arg(long)]
         lock_session: bool,
+        /// Disable the per-client taint floor. Sessions from the same client address then no
+        /// longer share taint, and UDP DNS falls back to the gateway-wide high-water mark.
+        #[arg(long)]
+        no_client_binding: bool,
         /// Explicitly allow binding DNS or Admin Console on non-loopback interfaces
         #[arg(long)]
         allow_non_loopback: bool,
@@ -142,6 +146,7 @@ fn main() {
             admin_listen,
             ecs_out,
             lock_session,
+            no_client_binding,
             allow_non_loopback,
         } => cmd_serve(
             policy,
@@ -150,6 +155,7 @@ fn main() {
             admin_listen,
             ecs_out,
             lock_session,
+            !no_client_binding,
             allow_non_loopback,
         ),
         Commands::Demo {
@@ -245,6 +251,7 @@ fn resolve_admin_token() -> (String, bool) {
     (hex::encode(buf), true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_serve(
     policy_path: Option<PathBuf>,
     proxy_listen: Option<String>,
@@ -252,6 +259,7 @@ fn cmd_serve(
     admin_listen: Option<String>,
     ecs_out: Option<PathBuf>,
     lock_session: bool,
+    bind_client_taint: bool,
     allow_non_loopback: bool,
 ) -> Result<(), String> {
     let mut cfg = match policy_path {
@@ -328,6 +336,7 @@ fn cmd_serve(
     if !policy.server.proxy_listen.is_empty() {
         let proxy_opts = ProxyOptions {
             lock_session,
+            bind_client_taint,
             ..ProxyOptions::default()
         };
         let (addr, h) = spawn_proxy_server(
@@ -341,17 +350,26 @@ fn cmd_serve(
     }
 
     if policy.dns.enabled && !policy.server.dns_listen.is_empty() {
-        // Use "*" fail-closed high-water mark so UDP DNS tracks taint across active HTTP sessions.
-        let (addr, h) = spawn_dns_server(
-            &policy.server.dns_listen,
-            Arc::clone(&evaluator),
-            "*".to_string(),
-            "agent-dns".to_string(),
-            Arc::clone(&stop),
-        )?;
-        println!(
-            "NetDIFT UDP DNS entropy guard listening on udp://{addr} (high-water lattice mode)"
-        );
+        let (addr, h, mode) = if bind_client_taint {
+            let (addr, h) = spawn_dns_server_per_client(
+                &policy.server.dns_listen,
+                Arc::clone(&evaluator),
+                "agent-dns".to_string(),
+                Arc::clone(&stop),
+            )?;
+            (addr, h, "per-client lattice mode")
+        } else {
+            // Use "*" fail-closed high-water mark so UDP DNS tracks taint across active HTTP sessions.
+            let (addr, h) = spawn_dns_server(
+                &policy.server.dns_listen,
+                Arc::clone(&evaluator),
+                "*".to_string(),
+                "agent-dns".to_string(),
+                Arc::clone(&stop),
+            )?;
+            (addr, h, "high-water lattice mode")
+        };
+        println!("NetDIFT UDP DNS entropy guard listening on udp://{addr} ({mode})");
         handles.push(h);
     }
 

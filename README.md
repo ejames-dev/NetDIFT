@@ -110,7 +110,7 @@ NETDIFT_SECRET="..." ./target/release/netdift verify-provenance "v1.<payload>.<m
 | Command | Purpose |
 | :--- | :--- |
 | `netdift demo` | Runs a self-contained 8-step red-team simulation over real local TCP & UDP sockets proving deterministic containment of HTTP exfil, CI/CD & MCP pivots, DNS tunneling, and cross-agent worm laundering, plus single-use human declassification and replay blocking. |
-| `netdift serve` | Starts the bounded HTTP/MCP/A2A wire proxy (`127.0.0.1:8090`), UDP DNS entropy guard (`127.0.0.1:5353`), and authenticated loopback Admin Web Console (`127.0.0.1:8091`) with optional live `--ecs-out` SIEM stream. |
+| `netdift serve` | Starts the bounded HTTP/MCP/A2A wire proxy (`127.0.0.1:8090`), UDP DNS entropy guard (`127.0.0.1:5353`), and authenticated loopback Admin Web Console (`127.0.0.1:8091`) with optional live `--ecs-out` SIEM stream. Sessions are bound to a per-client taint floor by default (`--no-client-binding` to disable). |
 | `netdift bench` | Evaluates Clean-Agent False-Positive Rate, Attack Containment Recall, and Wire Overhead (µs) across 5 labeled security cohorts. |
 | `netdift declassify` | Mints a single-use, HMAC-signed, tightly scoped `X-NetDIFT-Declassify` checkpoint without resetting session taint. |
 | `netdift verify-provenance` | Verifies and decodes an `X-NetDIFT-Provenance` cross-agent taint header offline in constant time. |
@@ -137,6 +137,7 @@ Run `./target/release/netdift bench --sessions 10` to reproduce locally:
 
 - **Audited Cryptography:** Constant-time HMAC-SHA256 (`hmac`, `sha2`, `subtle`) with isolated domain-separated subkeys for `X-NetDIFT-Provenance` and `X-NetDIFT-Declassify`, plus fail-closed tamper escalation and single-use `jti` nonce replay protection.
 - **Anti-SSRF & Protocol Smuggling Defenses:** Rejects `Content-Length` + `Transfer-Encoding` smuggling, duplicate/mismatched `Host` headers, HTTP method-override headers, MCP JSON-RPC batch-array hiding (`[read_file, exec_shell]`), and DNS-rebinding/SSRF to loopback, IMDS (`169.254.169.254`), or private RFC1918 IPs on external origins.
+- **Client-Bound Session Taint:** Every session shares a monotonic taint floor with its client address (all loopback sources collapse to one client, IPv6 is keyed by `/64`), so a hijacked agent cannot shed taint by switching `X-NetDIFT-Session` values. UDP DNS queries are judged against the querying client's floor, falling back to the gateway-wide high-water mark for unknown clients.
 - **Fail-Closed By Construction:** Unknown MCP tools, unclassified external origins, saturated tainted session/nonce tables, and malformed/forged provenance headers all fail closed.
 - **Hardened Loopback Console & Reports:** Authenticated `POST /api/declassify` (`X-NetDIFT-Admin-Token`), strict loopback `Host` DNS-rebinding checks, strict CSP, zero external CDNs, zero `innerHTML`, and `0600` Unix permissions (with symlink refusal) on exported ECS JSONL and HTML reports.
 
@@ -159,10 +160,20 @@ cargo test --all-targets
 3. **`NetDIFT`** *(Rust — Zero-Trust Containment)* — Deterministic network-layer Dynamic Information Flow Tracking & monotonic capability attenuation protecting your own internal agents.
 
 ## Roadmap
-- [ ] Pure-Rust Linux eBPF (`aya`) socket/cgroup enforcement daemon sharing `netdift::lattice` & `netdift::policy`
-- [ ] Optional TLS MITM / CONNECT inspection mode with explicit enterprise CA pinning for HTTPS egress
+
+### v0.2.0: Close containment gaps
+- [x] Bind session taint to the client so a hijacked agent cannot shed its label by rotating `X-NetDIFT-Session`
+- [x] Per-client DNS session mapping instead of a single gateway-wide high-water mark
+- [ ] `cargo-fuzz` targets for the HTTP/1.1, RFC 1035 DNS, and `yamlmini` policy parsers, run in CI
+- [ ] Pluggable `SessionStore` backend trait (in-memory remains the default)
+- [ ] OpenTelemetry (`OTLP`/HTTP) span export alongside Elastic Common Schema (`ECS v8.11.0`) JSONL
+
+### v0.3.0: HTTPS and scale-out
+- [ ] Optional TLS MITM / CONNECT inspection mode with explicit enterprise CA pinning for HTTPS egress (today `CONNECT` and `https://` proxy targets are rejected with `501`)
 - [ ] Persistent SQLite/Redis nonce & session state backend for horizontally scaled multi-node gateways
-- [ ] OpenTelemetry (`OTLP`) span export alongside Elastic Common Schema (`ECS v8.11.0`) JSONL
+
+### Later
+- [ ] Pure-Rust Linux eBPF (`aya`) socket/cgroup enforcement daemon, after splitting `netdift::lattice` & `netdift::policy` into a shared library crate
 
 ## Security & License
 - Architecture & formal IFC model: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)

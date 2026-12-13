@@ -1,11 +1,11 @@
 //! RFC 1035 DNS exfiltration guard, Shannon entropy analyzer, and bounded UDP DNS server.
 
 use crate::evaluator::Evaluator;
-use crate::lattice::Confidentiality;
-use crate::store::{ProtocolKind, Verdict};
+use crate::lattice::{Confidentiality, SecurityLabel};
+use crate::store::{client_key_for, ProtocolKind, Verdict};
 use chrono::{DateTime, Utc};
 use std::io::ErrorKind;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -296,15 +296,71 @@ pub fn evaluate_dns_query(
     now: DateTime<Utc>,
 ) -> Result<DnsEvalOutcome, String> {
     let started = Instant::now();
-    let (query, raw_labels) = parse_dns_query_detailed(packet)?;
-    let policy = evaluator.policy();
     let sid_trimmed = session_id.trim();
     let use_high_water = sid_trimmed.is_empty() || sid_trimmed == "*";
-    let label = if use_high_water {
-        evaluator.store().high_water_label(now)
+    let (label, audit_session) = if use_high_water {
+        (
+            evaluator.store().high_water_label(now),
+            "dns-global".to_string(),
+        )
     } else {
-        evaluator.store().current_label(sid_trimmed, now)
+        (
+            evaluator.store().current_label(sid_trimmed, now),
+            sid_trimmed.to_string(),
+        )
     };
+    evaluate_dns_with_label(
+        evaluator,
+        label,
+        &audit_session,
+        agent_name,
+        packet,
+        now,
+        started,
+    )
+}
+
+/// Evaluate a raw DNS query against the taint floor of the client that sent it
+/// (see [`client_key_for`]). Clients never seen by the HTTP proxy fall back to the
+/// global high-water mark, so an unrecognized source address cannot obtain a clean label.
+pub fn evaluate_dns_query_from_client(
+    evaluator: &Evaluator,
+    client_ip: IpAddr,
+    agent_name: &str,
+    packet: &[u8],
+    now: DateTime<Utc>,
+) -> Result<DnsEvalOutcome, String> {
+    let started = Instant::now();
+    let key = client_key_for(client_ip);
+    let (label, audit_session) = match evaluator.store().client_label(&key, now) {
+        Some(floor) => (floor, format!("dns-client:{key}")),
+        None => (
+            evaluator.store().high_water_label(now),
+            "dns-global".to_string(),
+        ),
+    };
+    evaluate_dns_with_label(
+        evaluator,
+        label,
+        &audit_session,
+        agent_name,
+        packet,
+        now,
+        started,
+    )
+}
+
+fn evaluate_dns_with_label(
+    evaluator: &Evaluator,
+    label: SecurityLabel,
+    audit_session: &str,
+    agent_name: &str,
+    packet: &[u8],
+    now: DateTime<Utc>,
+    started: Instant,
+) -> Result<DnsEvalOutcome, String> {
+    let (query, raw_labels) = parse_dns_query_detailed(packet)?;
+    let policy = evaluator.policy();
     let origin = policy.classify_host(&query.qname);
 
     let qname_lower = query.qname.trim_end_matches('.').to_ascii_lowercase();
@@ -432,11 +488,6 @@ pub fn evaluate_dns_query(
         "qtype={} max_len={} H={:.2}",
         query.qtype, query.max_label_len, query.max_label_entropy
     );
-    let audit_session = if use_high_water {
-        "dns-global"
-    } else {
-        sid_trimmed
-    };
 
     evaluator.store().record_event(
         audit_session,
@@ -478,6 +529,44 @@ pub fn spawn_dns_server(
     default_agent: String,
     stop: Arc<AtomicBool>,
 ) -> Result<(SocketAddr, JoinHandle<()>), String> {
+    spawn_dns_loop(
+        bind_addr,
+        evaluator,
+        DnsSessionMode::Fixed(default_session_id),
+        default_agent,
+        stop,
+    )
+}
+
+/// Like [`spawn_dns_server`], but evaluates each query against the taint floor of
+/// the client that sent it via [`evaluate_dns_query_from_client`].
+pub fn spawn_dns_server_per_client(
+    bind_addr: &str,
+    evaluator: Arc<Evaluator>,
+    default_agent: String,
+    stop: Arc<AtomicBool>,
+) -> Result<(SocketAddr, JoinHandle<()>), String> {
+    spawn_dns_loop(
+        bind_addr,
+        evaluator,
+        DnsSessionMode::PerClient,
+        default_agent,
+        stop,
+    )
+}
+
+enum DnsSessionMode {
+    Fixed(String),
+    PerClient,
+}
+
+fn spawn_dns_loop(
+    bind_addr: &str,
+    evaluator: Arc<Evaluator>,
+    mode: DnsSessionMode,
+    default_agent: String,
+    stop: Arc<AtomicBool>,
+) -> Result<(SocketAddr, JoinHandle<()>), String> {
     let socket =
         UdpSocket::bind(bind_addr).map_err(|e| format!("bind DNS UDP {bind_addr}: {e}"))?;
     let local_addr = socket
@@ -501,13 +590,19 @@ pub fn spawn_dns_server(
                             continue;
                         }
                         let pkt = &buf[..n];
-                        let resp = match evaluate_dns_query(
-                            &evaluator,
-                            &default_session_id,
-                            &default_agent,
-                            pkt,
-                            Utc::now(),
-                        ) {
+                        let result = match &mode {
+                            DnsSessionMode::Fixed(sid) => {
+                                evaluate_dns_query(&evaluator, sid, &default_agent, pkt, Utc::now())
+                            }
+                            DnsSessionMode::PerClient => evaluate_dns_query_from_client(
+                                &evaluator,
+                                peer.ip(),
+                                &default_agent,
+                                pkt,
+                                Utc::now(),
+                            ),
+                        };
+                        let resp = match result {
                             Ok(outcome) => {
                                 if outcome.allowed {
                                     let ipv4 = if outcome.query.qtype == 1 {
@@ -601,6 +696,46 @@ mod tests {
         Arc::new(Evaluator::new(policy, codec, store))
     }
 
+    #[test]
+    fn per_client_dns_uses_client_floor_and_falls_back_to_high_water() {
+        let eval = test_evaluator();
+        let now = Utc::now();
+        let store = eval.store();
+
+        assert!(store.bind_client("sess-tainted", "agent", "loopback", now));
+        let vault = eval.policy().classify_host("vault.internal");
+        eval.record_ingress_response(
+            "sess-tainted",
+            "agent",
+            &vault,
+            "vault.internal",
+            "GET",
+            "/v1/secrets",
+            now,
+        );
+        assert!(store.bind_client("sess-clean", "agent", "10.0.0.6", now));
+
+        let q_exfil =
+            build_dns_query(7, "c2tfbGl2ZV85ZjhhN2I2YzVkNGUzZjJh.exfil.evil.example", 16).unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+        // Any loopback source maps to the tainted loopback floor.
+        let out =
+            evaluate_dns_query_from_client(&eval, ip("127.0.0.5"), "a", &q_exfil, now).unwrap();
+        assert!(!out.allowed);
+        assert_eq!(out.rule_id, "dns_entropy_exfil");
+
+        // A known clean client is no longer penalized by another client's taint.
+        let out =
+            evaluate_dns_query_from_client(&eval, ip("10.0.0.6"), "a", &q_exfil, now).unwrap();
+        assert!(out.allowed);
+
+        // An unknown client falls back to the global high-water mark.
+        let out =
+            evaluate_dns_query_from_client(&eval, ip("10.0.0.7"), "a", &q_exfil, now).unwrap();
+        assert!(!out.allowed);
+        assert_eq!(out.rule_id, "dns_entropy_exfil");
+    }
     #[test]
     fn shannon_entropy_matches_expected_bounds() {
         assert_eq!(shannon_entropy(""), 0.0);

@@ -36,6 +36,16 @@ $$L_{\text{next}} = L_{\text{curr}} \sqcup L_{\text{in}} = \left(\max(I_{\text{c
 
 Because the join operator is strictly non-decreasing in Rust's type system (`SecurityLabel::join`), no prompt injection, tool output, or agent request can ever lower a session's taint level.
 
+### Client-Bound Session Taint
+
+`X-NetDIFT-Session` is chosen by the client, so on its own a hijacked agent could switch to a fresh session ID and get a `CLEAN` label. `netdift serve` therefore binds every session to a monotonic **client taint floor** $L_{\text{client}}$, keyed by the client's source address:
+
+$$L_{\text{sess}} \mathrel{\sqcup}= L_{\text{client}} \quad\text{(on every request)}, \qquad L_{\text{client}} \mathrel{\sqcup}= L_{\text{sess}} \quad\text{(on every escalation)}$$
+
+- All loopback sources (`127.0.0.0/8`, `::1`, IPv4-mapped loopback) share one client key, and IPv6 clients are keyed by their `/64` prefix, because both can be rotated freely by an agent.
+- Agents that share a source address share taint. This fails closed; pin each agent to its own address or network namespace if they need independent labels.
+- An escalation caused by the floor is recorded as a `client-taint-floor` provenance edge.
+- Pass `--no-client-binding` to restore per-header sessions with no shared floor.
 ### Capability Attenuation Rules
 
 | Session Lattice State | Deterministic Wire-Layer Enforcement |
@@ -125,6 +135,7 @@ NetDIFT includes a wire-level RFC 1035 UDP DNS inspector evaluating outbound que
 - Computes per-label **Shannon entropy**:
   $$H(X) = -\sum_{c} p(c) \log_2 p(c)$$
 - Flags queries exceeding `max_label_entropy`, `max_label_length`, or `max_qname_length`, or targeting domains outside `allowlisted_domains`.
+- Judges each query against the taint floor of the client that sent it. Clients the HTTP proxy has never seen fall back to the gateway-wide high-water mark (`serve --no-client-binding` uses the high-water mark for every query).
 - In the **Lethal Trifecta** (`Untrusted ∧ Confidential`), deterministically replies with `RCODE=5 (REFUSED)` for non-allowlisted or high-entropy queries while recording an ECS SIEM alert.
 
 ---

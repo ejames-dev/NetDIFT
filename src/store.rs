@@ -5,10 +5,13 @@ use crate::lattice::{ProvenanceEdge, SecurityLabel};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
 pub const MAX_SESSION_ID_LEN: usize = 128;
 const MAX_ACTIVE_SESSIONS: usize = 4096;
+const MAX_ACTIVE_CLIENTS: usize = 4096;
+const MAX_CLIENT_KEY_LEN: usize = 128;
 const MAX_EDGES_PER_SESSION: usize = 128;
 const MAX_NONCE_CACHE: usize = 8192;
 const MAX_STORED_STR_LEN: usize = 256;
@@ -49,6 +52,9 @@ pub struct AgentSession {
     pub inherited_taint_count: u64,
     pub max_hop_seen: u8,
     pub provenance_chain: Vec<ProvenanceEdge>,
+    /// Client key (see [`client_key_for`]) whose taint floor this session is bound to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
 }
 
 /// Structured audit event for every evaluated egress/DNS/A2A decision.
@@ -103,10 +109,17 @@ pub struct Snapshot {
 
 type EventHook = Arc<dyn Fn(&AuditEvent) + Send + Sync>;
 
+/// Monotonic taint floor shared by every session bound to the same client.
+struct ClientFloor {
+    label: SecurityLabel,
+    last_seen: DateTime<Utc>,
+}
+
 struct Inner {
     session_ttl: Duration,
     max_events: usize,
     sessions: HashMap<String, AgentSession>,
+    clients: HashMap<String, ClientFloor>,
     events: VecDeque<AuditEvent>,
     consumed_nonces: HashMap<String, i64>,
     event_seq: u64,
@@ -115,6 +128,31 @@ struct Inner {
     hooks: Vec<EventHook>,
 }
 
+/// Map a client socket address to the key its taint floor is tracked under.
+///
+/// Every loopback address collapses to one key because any local process can bind
+/// arbitrary `127.0.0.0/8` sources, and IPv6 clients are keyed by their `/64` prefix
+/// because hosts can mint fresh interface identifiers at will. Either would otherwise
+/// let a tainted agent rotate source addresses to obtain a clean floor.
+pub fn client_key_for(ip: IpAddr) -> String {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    if ip.is_loopback() {
+        return "loopback".to_string();
+    }
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
 /// Canonicalize a session identifier consistently across every read and write.
 pub fn normalize_session_id(session_id: &str) -> String {
     truncate_str(session_id.trim(), MAX_SESSION_ID_LEN)
@@ -139,6 +177,7 @@ impl SessionStore {
                 session_ttl: ttl,
                 max_events: max_events.clamp(50, 20_000),
                 sessions: HashMap::new(),
+                clients: HashMap::new(),
                 events: VecDeque::new(),
                 consumed_nonces: HashMap::new(),
                 event_seq: 0,
@@ -200,6 +239,121 @@ impl SessionStore {
         combined
     }
 
+    /// Bind `session_id` to `client_key`'s monotonic taint floor.
+    ///
+    /// The session label is joined with the client floor (recording a provenance edge if
+    /// it escalates), and the floor is joined with the session label. Later escalations of
+    /// the session also raise the floor, so a client cannot shed taint by switching to a
+    /// fresh session ID. Returns `false` (fail closed) when the client table is saturated
+    /// with active tainted clients and `client_key` is new.
+    pub fn bind_client(
+        &self,
+        session_id: &str,
+        agent_name: &str,
+        client_key: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let mut g = self.inner.write().expect("store rwlock poisoned");
+        let ttl = g.session_ttl;
+        let key = truncate_str(client_key.trim(), MAX_CLIENT_KEY_LEN);
+        let sid = normalize_session_id(session_id);
+
+        if g.clients
+            .get(&key)
+            .is_some_and(|c| now.signed_duration_since(c.last_seen) > ttl)
+        {
+            g.clients.remove(&key);
+        }
+        if !g.clients.contains_key(&key) {
+            evict_clean_or_expired_clients(&mut g.clients, ttl, now);
+            if g.clients.len() >= MAX_ACTIVE_CLIENTS {
+                return false;
+            }
+        }
+        let floor = g
+            .clients
+            .get(&key)
+            .map(|c| c.label)
+            .unwrap_or(SecurityLabel::CLEAN);
+
+        if g.sessions
+            .get(&sid)
+            .is_some_and(|s| now.signed_duration_since(s.last_seen) > ttl)
+        {
+            g.sessions.remove(&sid);
+        }
+        if !g.sessions.contains_key(&sid) {
+            evict_clean_or_expired_sessions(&mut g.sessions, ttl, now);
+            if g.sessions.len() >= MAX_ACTIVE_SESSIONS {
+                // The evaluator rejects this request with `session_table_saturated`, but
+                // the client floor itself must still be tracked.
+                g.clients
+                    .entry(key)
+                    .or_insert(ClientFloor {
+                        label: SecurityLabel::CLEAN,
+                        last_seen: now,
+                    })
+                    .last_seen = now;
+                return true;
+            }
+        }
+
+        let sess = g
+            .sessions
+            .entry(sid.clone())
+            .or_insert_with(|| AgentSession {
+                session_id: sid.clone(),
+                agent_name: truncate_str(agent_name, 128),
+                label: SecurityLabel::CLEAN,
+                posture: SecurityLabel::CLEAN.posture_badge().to_string(),
+                first_seen: now,
+                last_seen: now,
+                total_requests: 0,
+                allowed_requests: 0,
+                blocked_requests: 0,
+                declassified_requests: 0,
+                inherited_taint_count: 0,
+                max_hop_seen: 0,
+                provenance_chain: Vec::new(),
+                client: None,
+            });
+        sess.last_seen = now;
+        sess.client = Some(key.clone());
+        let prior = sess.label;
+        if sess.label.join_in_place(floor) {
+            sess.posture = sess.label.posture_badge().to_string();
+            if sess.provenance_chain.len() < MAX_EDGES_PER_SESSION {
+                sess.provenance_chain.push(ProvenanceEdge {
+                    timestamp: now,
+                    origin_name: "client-taint-floor".to_string(),
+                    host: key.clone(),
+                    method: "BIND".to_string(),
+                    target: String::new(),
+                    prior_label: prior,
+                    new_label: sess.label,
+                    inherited_from_agent: None,
+                    hop_count: 0,
+                    reason: truncate_str(
+                        &format!("Inherited taint floor of client {key}"),
+                        MAX_STORED_STR_LEN,
+                    ),
+                });
+            }
+        }
+        let label = sess.label;
+        raise_client_floor(&mut g.clients, Some(&key), label, now);
+        true
+    }
+
+    /// Return the taint floor of a known, non-expired client.
+    pub fn client_label(&self, client_key: &str, now: DateTime<Utc>) -> Option<SecurityLabel> {
+        let g = self.inner.read().expect("store rwlock poisoned");
+        let key = truncate_str(client_key.trim(), MAX_CLIENT_KEY_LEN);
+        g.clients
+            .get(&key)
+            .filter(|c| now.signed_duration_since(c.last_seen) <= g.session_ttl)
+            .map(|c| c.label)
+    }
     /// Return the current highest hop count observed for a session.
     pub fn current_hop_count(&self, session_id: &str, now: DateTime<Utc>) -> u8 {
         let sid = normalize_session_id(session_id);
@@ -275,6 +429,7 @@ impl SessionStore {
                 inherited_taint_count: 0,
                 max_hop_seen: 0,
                 provenance_chain: Vec::new(),
+                client: None,
             });
 
         sess.last_seen = now;
@@ -303,9 +458,11 @@ impl SessionStore {
             });
         }
         let after = sess.label;
+        let client = sess.client.clone();
         if is_inherited {
             g.metrics.cross_agent_inheritances += 1;
         }
+        raise_client_floor(&mut g.clients, client.as_deref(), after, now);
         (prior, after)
     }
 
@@ -390,11 +547,14 @@ impl SessionStore {
                     inherited_taint_count: 0,
                     max_hop_seen: 0,
                     provenance_chain: Vec::new(),
+                    client: None,
                 });
             sess.last_seen = now;
             sess.total_requests += 1;
             sess.label.join_in_place(label_after);
             sess.posture = sess.label.posture_badge().to_string();
+            let sess_label = sess.label;
+            let sess_client = sess.client.clone();
 
             match verdict {
                 Verdict::Allow => sess.allowed_requests += 1,
@@ -403,6 +563,7 @@ impl SessionStore {
             }
 
             let inherited_worm = sess.inherited_taint_count > 0;
+            raise_client_floor(&mut g.clients, sess_client.as_deref(), sess_label, now);
 
             g.event_seq += 1;
             g.total_latency_micros += latency_micros;
@@ -554,6 +715,48 @@ fn evict_clean_or_expired_sessions(
     }
 }
 
+fn raise_client_floor(
+    clients: &mut HashMap<String, ClientFloor>,
+    client_key: Option<&str>,
+    label: SecurityLabel,
+    now: DateTime<Utc>,
+) {
+    let Some(key) = client_key else {
+        return;
+    };
+    let floor = clients.entry(key.to_string()).or_insert(ClientFloor {
+        label: SecurityLabel::CLEAN,
+        last_seen: now,
+    });
+    floor.label.join_in_place(label);
+    floor.last_seen = now;
+}
+
+/// Evict expired clients first, then oldest CLEAN clients only; tainted floors are
+/// never evicted while active.
+fn evict_clean_or_expired_clients(
+    clients: &mut HashMap<String, ClientFloor>,
+    ttl: Duration,
+    now: DateTime<Utc>,
+) {
+    if clients.len() < MAX_ACTIVE_CLIENTS {
+        return;
+    }
+    clients.retain(|_, c| now.signed_duration_since(c.last_seen) <= ttl);
+    if clients.len() < MAX_ACTIVE_CLIENTS {
+        return;
+    }
+    let mut clean_oldest: Vec<(String, DateTime<Utc>)> = clients
+        .iter()
+        .filter(|(_, c)| c.label == SecurityLabel::CLEAN)
+        .map(|(k, c)| (k.clone(), c.last_seen))
+        .collect();
+    clean_oldest.sort_by_key(|(_, ts)| *ts);
+    let drop_count = (clean_oldest.len() / 10).max(1);
+    for (k, _) in clean_oldest.into_iter().take(drop_count) {
+        clients.remove(&k);
+    }
+}
 /// UTF-8 safe rune truncation.
 pub fn truncate_str(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
@@ -613,5 +816,89 @@ mod tests {
         let snap = store.snapshot_bounded(now, 10, 5, 50);
         assert_eq!(snap.sessions.len(), 1);
         assert_eq!(snap.sessions[0].provenance_chain.len(), 1);
+    }
+
+    #[test]
+    fn client_key_collapses_loopback_mapped_v4_and_v6_interface_ids() {
+        let k = |s: &str| client_key_for(s.parse().unwrap());
+        assert_eq!(k("127.0.0.1"), "loopback");
+        assert_eq!(k("127.9.8.7"), "loopback");
+        assert_eq!(k("::1"), "loopback");
+        assert_eq!(k("::ffff:127.0.0.2"), "loopback");
+        assert_eq!(k("::ffff:10.0.0.5"), "10.0.0.5");
+        assert_eq!(k("10.0.0.5"), "10.0.0.5");
+        assert_eq!(k("2001:db8:1:2::1"), "2001:db8:1:2::/64");
+        assert_eq!(k("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), "2001:db8:1:2::/64");
+        assert_ne!(k("2001:db8:1:3::1"), k("2001:db8:1:2::1"));
+    }
+
+    #[test]
+    fn client_floor_prevents_shedding_taint_by_rotating_session_ids() {
+        let store = SessionStore::new(120, 500);
+        let now = Utc::now();
+        let trifecta = SecurityLabel::new(Integrity::Untrusted, Confidentiality::Confidential);
+
+        // A clean session bound before the client became tainted.
+        assert!(store.bind_client("sess-old", "agent", "loopback", now));
+        assert!(store.bind_client("sess-a", "agent", "loopback", now));
+        store.join_label(
+            "sess-a",
+            "agent",
+            trifecta,
+            "public-github",
+            "github.com",
+            "GET",
+            "/issues/1",
+            None,
+            0,
+            "poisoned issue",
+            now,
+        );
+        assert_eq!(store.client_label("loopback", now), Some(trifecta));
+
+        // A brand-new session from the same client inherits the floor.
+        assert_eq!(store.current_label("sess-fresh", now), SecurityLabel::CLEAN);
+        assert!(store.bind_client("sess-fresh", "agent", "loopback", now));
+        assert_eq!(store.current_label("sess-fresh", now), trifecta);
+        let snap = store.snapshot(now);
+        let fresh = snap
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "sess-fresh")
+            .unwrap();
+        assert_eq!(fresh.client.as_deref(), Some("loopback"));
+        assert_eq!(fresh.provenance_chain[0].origin_name, "client-taint-floor");
+
+        // A pre-existing clean session picks up the floor on its next request.
+        assert!(store.bind_client("sess-old", "agent", "loopback", now));
+        assert_eq!(store.current_label("sess-old", now), trifecta);
+
+        // Other clients are unaffected; unknown clients have no floor.
+        assert!(store.bind_client("sess-other", "agent", "10.0.0.6", now));
+        assert_eq!(store.current_label("sess-other", now), SecurityLabel::CLEAN);
+        assert_eq!(store.client_label("10.0.0.7", now), None);
+
+        // Taint recorded via record_event also raises the floor.
+        let semi = SecurityLabel::new(Integrity::SemiTrusted, Confidentiality::Public);
+        store.record_event(
+            "sess-other",
+            "agent",
+            ProtocolKind::Http,
+            "GET",
+            "x",
+            "/",
+            "o",
+            None,
+            Verdict::Allow,
+            "allow",
+            "r",
+            SecurityLabel::CLEAN,
+            semi,
+            None,
+            None,
+            1,
+            now,
+        );
+        assert_eq!(store.client_label("10.0.0.6", now), Some(semi));
     }
 }
