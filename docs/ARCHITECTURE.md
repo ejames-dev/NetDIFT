@@ -127,6 +127,16 @@ Bound strictly to: `jti` (unique nonce), `session_id`, `method`, `target_host`, 
 
 ---
 
+### Shared State Backend (`src/backend.rs`)
+
+`SessionStore` splits its state in two:
+
+| State | Where it lives | Why |
+| :--- | :--- | :--- |
+| Session labels and max hop counts, client taint floors, consumed declassification `jti` nonces | `StateBackend` (default `MemoryBackend`) | Enforcement depends on it, so every gateway node must see the same values. |
+| Request counters, provenance chains, audit events, metrics, ECS hooks | Node-local `SessionStore` | Forensic only; each node reports what it saw to the SIEM. |
+
+Backend operations are limited to a per-axis maximum join, reads, a capacity check, and set-if-absent for nonces, so each one maps onto a single atomic statement or script in SQLite or Redis. Backends must never lower a live label, never evict a live tainted record, and must fail closed when they cannot record a nonce.
 ## 5. DNS Exfiltration Inspector (`src/dns.rs`)
 
 NetDIFT includes a wire-level RFC 1035 UDP DNS inspector evaluating outbound queries against the querying session's lattice state:

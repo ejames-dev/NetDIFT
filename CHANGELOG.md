@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - **Parser fuzzing (`fuzz/`, `.github/workflows/fuzz.yml`):** `cargo-fuzz` targets for the HTTP/1.1 request and response parsers, DNS query parser and guard, `yamlmini` policy loader, MCP body inspection, and provenance/declassification header verification, with seed corpora and a CI job. A new `fuzzing` cargo feature exposes the HTTP parser entry points, which now read from a generic deadline-aware stream instead of `TcpStream` directly.
+- **Pluggable state backend (`src/backend.rs`):** New `StateBackend` trait for the enforcement state every gateway node must share: session labels and hop counts, client taint floors, and consumed declassification nonces. Each operation is a monotonic join, a read, or a set-if-absent, so SQLite or Redis backends can implement it atomically. `MemoryBackend` is the default, and `SessionStore::with_backend` lets several stores share one backend. Forensic records, audit events, and metrics stay node-local.
 
 ### Security
 - **Client-bound session taint (`src/store.rs`, `src/proxy.rs`):** `netdift serve` now binds every session to a monotonic per-client taint floor keyed by source address (loopback collapsed to one key, IPv6 keyed by `/64`). Previously a hijacked agent could shed its label by sending a fresh `X-NetDIFT-Session` value. Disable with `--no-client-binding`. Library callers opt in with `ProxyOptions::bind_client_taint`, which defaults to `false`.
