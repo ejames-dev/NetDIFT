@@ -165,7 +165,7 @@ cargo test --all-targets
 - [x] Bind session taint to the client so a hijacked agent cannot shed its label by rotating `X-NetDIFT-Session`
 - [x] Per-client DNS session mapping instead of a single gateway-wide high-water mark
 - [ ] `cargo-fuzz` targets for the HTTP/1.1, RFC 1035 DNS, and `yamlmini` policy parsers, run in CI
-- [ ] Pluggable `SessionStore` backend trait (in-memory remains the default)
+- [x] Pluggable `SessionStore` backend trait (in-memory remains the default)
 - [ ] OpenTelemetry (`OTLP`/HTTP) span export alongside Elastic Common Schema (`ECS v8.11.0`) JSONL
 
 ### v0.3.0: HTTPS and scale-out

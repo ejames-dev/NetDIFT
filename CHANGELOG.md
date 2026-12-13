@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Pluggable state backend (`src/backend.rs`):** New `StateBackend` trait for the enforcement state every gateway node must share: session labels and hop counts, client taint floors, and consumed declassification nonces. Each operation is a monotonic join, a read, or a set-if-absent, so SQLite or Redis backends can implement it atomically. `MemoryBackend` is the default, and `SessionStore::with_backend` lets several stores share one backend. Forensic records, audit events, and metrics stay node-local.
+
 ### Security
 - **Client-bound session taint (`src/store.rs`, `src/proxy.rs`):** `netdift serve` now binds every session to a monotonic per-client taint floor keyed by source address (loopback collapsed to one key, IPv6 keyed by `/64`). Previously a hijacked agent could shed its label by sending a fresh `X-NetDIFT-Session` value. Disable with `--no-client-binding`. Library callers opt in with `ProxyOptions::bind_client_taint`, which defaults to `false`.
 - **Per-client DNS (`src/dns.rs`):** With client binding enabled, the UDP DNS guard judges each query against the querying client's floor instead of the gateway-wide high-water mark, and falls back to the high-water mark for clients it has not seen. Added `evaluate_dns_query_from_client` and `spawn_dns_server_per_client`.
