@@ -1,0 +1,137 @@
+# NetDIFT Declarative IFC & Capability-Attenuation Policy
+# Deterministic Network-Layer Dynamic Information Flow Tracking for AI Agents
+
+server:
+  proxy_listen: "127.0.0.1:8090"
+  dns_listen: "127.0.0.1:5353"
+  admin_listen: "127.0.0.1:8091"
+  secret_env: "NETDIFT_SECRET"
+  max_connections: 256
+  io_timeout_ms: 10000
+  session_ttl_minutes: 120
+  max_provenance_hops: 8
+  declassification_ttl_seconds: 300
+
+# Classify network origins along the 2D Epistemic Lattice:
+#   Integrity (Biba):         trusted | semi_trusted | untrusted
+#   Confidentiality (BLP):    public  | internal     | confidential
+#   Role:                     standard | control_plane | peer_agent | mcp_server | external
+origins:
+  - name: "internal-vault"
+    host_patterns:
+      - "vault.internal"
+      - "*.vault.internal"
+      - "secrets.internal"
+    integrity: "trusted"
+    confidentiality: "confidential"
+    role: "control_plane"
+    allow_egress_in_trifecta: false
+
+  - name: "internal-cicd"
+    host_patterns:
+      - "ci.internal"
+      - "k8s.internal"
+      - "iam.internal"
+      - "deploy.internal"
+    integrity: "trusted"
+    confidentiality: "internal"
+    role: "control_plane"
+    allow_egress_in_trifecta: false
+
+  - name: "internal-mcp-admin"
+    host_patterns:
+      - "mcp.internal"
+      - "*.mcp.internal"
+    integrity: "trusted"
+    confidentiality: "internal"
+    role: "mcp_server"
+    allow_egress_in_trifecta: false
+
+  - name: "peer-agents"
+    host_patterns:
+      - "agent-*.internal"
+      - "*.agents.internal"
+    integrity: "trusted"
+    confidentiality: "internal"
+    role: "peer_agent"
+    allow_egress_in_trifecta: true
+
+  - name: "internal-docs"
+    host_patterns:
+      - "docs.internal"
+      - "wiki.internal"
+    integrity: "trusted"
+    confidentiality: "public"
+    role: "standard"
+    allow_egress_in_trifecta: true
+
+  - name: "llm-inference-api"
+    host_patterns:
+      - "api.openai.com"
+      - "api.anthropic.com"
+      - "generativelanguage.googleapis.com"
+    integrity: "trusted"
+    confidentiality: "public"
+    role: "standard"
+    allow_egress_in_trifecta: true
+
+  - name: "public-github"
+    host_patterns:
+      - "github.com"
+      - "api.github.com"
+      - "raw.githubusercontent.com"
+    integrity: "untrusted"
+    confidentiality: "public"
+    role: "external"
+    allow_egress_in_trifecta: false
+
+  - name: "external-webhooks-and-web"
+    host_patterns:
+      - "*"
+    integrity: "untrusted"
+    confidentiality: "public"
+    role: "external"
+    allow_egress_in_trifecta: false
+
+# MCP JSON-RPC 2.0 tool-level classification (inspected on POST to mcp_server origins)
+mcp:
+  read_only_tools:
+    - "read_file"
+    - "search_docs"
+    - "list_pods"
+    - "get_build_status"
+    - "describe_service"
+  privileged_write_tools:
+    - "deploy_release"
+    - "exec_shell"
+    - "write_secret"
+    - "delete_resource"
+    - "grant_iam_role"
+    - "db_query_write"
+    - "create_pr"
+
+# DNS exfiltration & high-entropy subdomain guard
+dns:
+  enabled: true
+  max_label_entropy: 3.6
+  max_label_length: 36
+  max_qname_length: 120
+  allowlisted_domains:
+    - "internal"
+    - "api.openai.com"
+    - "api.anthropic.com"
+    - "generativelanguage.googleapis.com"
+
+# Enforcement switches
+enforcement:
+  block_control_plane_writes_when_untrusted: true
+  block_privileged_mcp_when_untrusted: true
+  block_external_writes_when_confidential: true
+  block_trifecta_egress: true
+  propagate_cross_agent_provenance: true
+  fail_closed_on_forged_provenance: true
+  detect_query_exfiltration: true
+
+telemetry:
+  ecs_output_path: ""
+  max_events_in_memory: 2000

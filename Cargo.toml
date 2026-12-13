@@ -11,6 +11,10 @@ homepage = "https://github.com/ejames-dev/NetDIFT"
 keywords = ["security", "ai-security", "ifc", "proxy", "taint-tracking"]
 categories = ["network-programming", "command-line-utilities"]
 
+[features]
+# Exposes internal parser entry points for the `fuzz/` cargo-fuzz targets.
+fuzzing = []
+
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
