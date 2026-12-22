@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Added
 - **DNS forwarding (`src/dns_forward.rs`):** `netdift serve --dns-upstream <ip[:port]>` (or `dns.upstream` in the policy) resolves allowed queries through an upstream server instead of answering `127.0.0.1`. Outbound queries are rebuilt from the name, type, and class alone. `TXT` and other types outside a short list are refused (`dns_type_not_forwarded`), and external names that resolve to private addresses are blocked (`dns_private_ip_block`). Forwarding is off by default. A new `dns_reply` fuzz target covers upstream replies.
 - **HTTPS to upstream servers (`src/tls.rs`):** The proxy can now connect to upstream servers over TLS 1.2 or 1.3 and checks their certificates against Mozilla's root certificates, plus any in `server.upstream_ca_file`. An origin with `upstream_tls: true` is reached over HTTPS when the agent asks for `http://`, and `https://` targets sent directly to the proxy are accepted instead of getting `501`. A TLS failure returns `502` with `upstream_tls_error` and never falls back to plain HTTP. This adds the `rustls`, `aws-lc-rs`, and `webpki-roots` dependencies and about 2 MB to the binary, and building from source now needs a C compiler.
@@ -15,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - **Behavior change:** `CONNECT` to an origin that does not allow it now returns `403` with rule `connect_not_allowed` and is audited, instead of an unaudited `405`.
 - **Behavior change:** The default policy sets `upstream_tls: true` for `api.openai.com`, `api.anthropic.com`, and `generativelanguage.googleapis.com`, so `http://` requests to them now go to port 443 over TLS. Existing policy files are unaffected until you add the setting.
+- **Library API:** `ServerConfig` and `OriginRule` have new public fields, so code that builds them field by field needs updating.
+- **Roadmap:** TLS inspection is now its own milestone, v0.4.0. Persistence and scale-out moved to v0.5.0.
 
 ## [0.2.0] - 2026-12-22
 

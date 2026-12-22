@@ -30,7 +30,7 @@ If the service's certificate comes from an internal CA, put that CA in a PEM fil
 
 Some tools insist on `https://` URLs. For those, set `allow_connect: true` on the origin instead. NetDIFT then checks only the host, and cuts the connection once the agent's taint rules it out. Anything inside goes unseen, so allow it per host and avoid it on the `"*"` entry. Chrome and Edge do not work this way. [CONNECT tunnels](ARCHITECTURE.md#connect-tunnels-srctunnelrs) lists the limits.
 
-**This guide needs a version newer than v0.2.0.** `--dns-upstream`, `upstream_tls`, and `allow_connect` are not in the v0.2.0 release, so build from `main` until the next one.
+**This guide needs v0.3.0 or newer.** Earlier versions do not have `--dns-upstream`, `upstream_tls`, or `allow_connect`.
 
 **Responses are buffered.** NetDIFT reads a whole response before passing it on, up to 4 MiB, and gives up after `server.io_timeout_ms` (10 seconds by default). Streamed responses arrive all at once. Raise the timeout if your model or tools take longer.
 

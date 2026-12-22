@@ -62,13 +62,13 @@ verify it:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf netdift-v0.2.0-x86_64-unknown-linux-musl.tar.gz
-./netdift-v0.2.0-x86_64-unknown-linux-musl/netdift demo
+tar -xzf netdift-v0.3.0-x86_64-unknown-linux-musl.tar.gz
+./netdift-v0.3.0-x86_64-unknown-linux-musl/netdift demo
 ```
 
 ### Build from source
 
-Requires **Rust (stable, Edition 2021)**.
+Requires **Rust 1.85 or newer** and a C compiler (used to build the TLS library).
 
 ```bash
 # Build release binary
@@ -192,12 +192,13 @@ CI runs every target for 2 minutes on each push and pull request, and for 30 min
 ### v0.3.0: Real-world egress
 - [x] Forward allowed DNS queries to an upstream resolver (`--dns-upstream`)
 - [x] [Deployment guide](docs/DEPLOYMENT.md) for forcing agent traffic through NetDIFT with firewall rules or network namespaces
-- [ ] HTTPS egress, in stages:
-  - [x] TLS connections from the proxy to upstream servers (`upstream_tls`)
-  - [x] `CONNECT` with host-level policy only, audited as uninspected (`allow_connect`, off by default)
-  - [ ] Optional TLS inspection with an explicitly configured enterprise CA
+- [x] TLS connections from the proxy to upstream servers (`upstream_tls`)
+- [x] `CONNECT` with host-level policy only, audited as uninspected (`allow_connect`, off by default)
 
-### v0.4.0: Persistence and scale-out
+### v0.4.0: TLS inspection
+- [ ] Optional inspection of `CONNECT` tunnels with an explicitly configured enterprise CA
+
+### v0.5.0: Persistence and scale-out
 - [ ] Fallible `StateBackend` operations, so requests fail closed when a backend is unavailable
 - [ ] SQLite backend so a single node keeps taint and nonces across restarts
 - [ ] Redis backend for horizontally scaled multi-node gateways
