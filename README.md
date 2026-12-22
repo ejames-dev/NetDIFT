@@ -179,11 +179,21 @@ CI runs every target for 2 minutes on each push and pull request, and for 30 min
 - [x] Per-client DNS session mapping instead of a single gateway-wide high-water mark
 - [x] `cargo-fuzz` targets for the HTTP/1.1, RFC 1035 DNS, and `yamlmini` policy parsers, run in CI
 - [x] Pluggable `SessionStore` backend trait (in-memory remains the default)
+- [x] Measure DNS label entropy on raw wire bytes so non-UTF-8 labels cannot evade the tunneling check
 - [ ] OpenTelemetry (`OTLP`/HTTP) span export alongside Elastic Common Schema (`ECS v8.11.0`) JSONL
 
-### v0.3.0: HTTPS and scale-out
-- [ ] Optional TLS MITM / CONNECT inspection mode with explicit enterprise CA pinning for HTTPS egress (today `CONNECT` and `https://` proxy targets are rejected with `501`)
-- [ ] Persistent SQLite/Redis nonce & session state backend for horizontally scaled multi-node gateways
+### v0.3.0: Real-world egress
+- [ ] Forward allowed DNS queries to an upstream resolver (today the guard answers every allowed `A` query with `127.0.0.1`)
+- [ ] Deployment guide for forcing agent traffic through NetDIFT with firewall rules or network namespaces
+- [ ] HTTPS egress, in stages (today `CONNECT` is rejected with `405` and `https://` proxy targets with `501`):
+  - [ ] TLS connections from the proxy to upstream servers
+  - [ ] `CONNECT` with host-level policy only, audited as uninspected
+  - [ ] Optional TLS inspection with an explicitly configured enterprise CA
+
+### v0.4.0: Persistence and scale-out
+- [ ] Fallible `StateBackend` operations, so requests fail closed when a backend is unavailable
+- [ ] SQLite backend so a single node keeps taint and nonces across restarts
+- [ ] Redis backend for horizontally scaled multi-node gateways
 
 ### Later
 - [ ] Pure-Rust Linux eBPF (`aya`) socket/cgroup enforcement daemon, after splitting `netdift::lattice` & `netdift::policy` into a shared library crate
