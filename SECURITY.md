@@ -24,6 +24,7 @@ If you discover a security vulnerability in NetDIFT—such as an IFC lattice byp
 
 ## Operational Hardening Checklist
 
+- Make NetDIFT the agent's only network path, as described in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). Proxy environment variables alone are not a boundary.
 - Provide a high-entropy secret (`>= 32` random bytes) via `NETDIFT_SECRET` in production; never commit secrets to git.
 - Keep `server.admin_listen` bound to loopback (`127.0.0.1`) and behind authenticated administrative controls.
 - Review [`policies/default_policy.yaml`](policies/default_policy.yaml) to accurately classify your internal Vault, CI/CD, Kubernetes, MCP servers, and peer agent domains before rollout.

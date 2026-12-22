@@ -108,6 +108,10 @@ NETDIFT_SECRET="..." ./target/release/netdift declassify \
 NETDIFT_SECRET="..." ./target/release/netdift verify-provenance "v1.<payload>.<mac>"
 ```
 
+### Deploying it for real
+
+NetDIFT only controls traffic that passes through it, and a hijacked agent can ignore `http_proxy`. [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) shows how to make NetDIFT an agent's only way out on Linux, using a network namespace or firewall rules, and how to check that it holds.
+
 ### CLI Commands
 
 | Command | Purpose |
@@ -187,7 +191,7 @@ CI runs every target for 2 minutes on each push and pull request, and for 30 min
 
 ### v0.3.0: Real-world egress
 - [x] Forward allowed DNS queries to an upstream resolver (`--dns-upstream`)
-- [ ] Deployment guide for forcing agent traffic through NetDIFT with firewall rules or network namespaces
+- [x] [Deployment guide](docs/DEPLOYMENT.md) for forcing agent traffic through NetDIFT with firewall rules or network namespaces
 - [ ] HTTPS egress, in stages (today `CONNECT` is rejected with `405` and `https://` proxy targets with `501`):
   - [ ] TLS connections from the proxy to upstream servers
   - [ ] `CONNECT` with host-level policy only, audited as uninspected
