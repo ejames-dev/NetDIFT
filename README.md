@@ -160,7 +160,7 @@ cargo test --all-targets
 
 ### Fuzzing
 
-The `fuzz/` crate holds [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) targets for the HTTP/1.1 request and response parsers, the RFC 1035 DNS parser and guard, upstream DNS replies, the `yamlmini` policy loader, MCP JSON-RPC body inspection, and the provenance/declassification header verifiers. They need a nightly toolchain:
+The `fuzz/` crate holds [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) targets for the HTTP/1.1 request and response parsers, the TLS ClientHello parser, the RFC 1035 DNS parser and guard, upstream DNS replies, the `yamlmini` policy loader, MCP JSON-RPC body inspection, and the provenance/declassification header verifiers. They need a nightly toolchain:
 
 ```bash
 rustup toolchain install nightly
@@ -192,9 +192,9 @@ CI runs every target for 2 minutes on each push and pull request, and for 30 min
 ### v0.3.0: Real-world egress
 - [x] Forward allowed DNS queries to an upstream resolver (`--dns-upstream`)
 - [x] [Deployment guide](docs/DEPLOYMENT.md) for forcing agent traffic through NetDIFT with firewall rules or network namespaces
-- [ ] HTTPS egress, in stages (`CONNECT`, which most clients use for `https://` URLs, is still rejected with `405`):
+- [ ] HTTPS egress, in stages:
   - [x] TLS connections from the proxy to upstream servers (`upstream_tls`)
-  - [ ] `CONNECT` with host-level policy only, audited as uninspected
+  - [x] `CONNECT` with host-level policy only, audited as uninspected (`allow_connect`, off by default)
   - [ ] Optional TLS inspection with an explicitly configured enterprise CA
 
 ### v0.4.0: Persistence and scale-out

@@ -13,6 +13,9 @@ use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 
 pub const MAX_SESSION_ID_LEN: usize = 128;
+/// Audit rule for the end of a `CONNECT` tunnel. It reports byte counts for a request that was
+/// already counted when the tunnel opened, so it does not change request metrics.
+pub const CONNECT_CLOSED_RULE: &str = "connect_closed";
 const MAX_CLIENT_KEY_LEN: usize = 128;
 const MAX_EDGES_PER_SESSION: usize = 128;
 const MAX_STORED_STR_LEN: usize = 256;
@@ -480,21 +483,26 @@ impl SessionStore {
         let (event, hooks, client) = {
             let mut g = self.inner.write().expect("store rwlock poisoned");
             let sess = g.session_mut(&sid, agent_name, now);
-            sess.total_requests += 1;
             sess.apply(record);
-            match verdict {
-                Verdict::Allow => sess.allowed_requests += 1,
-                Verdict::Block => sess.blocked_requests += 1,
-                Verdict::Declassified => sess.declassified_requests += 1,
+            let counted = rule_id != CONNECT_CLOSED_RULE;
+            if counted {
+                sess.total_requests += 1;
+                match verdict {
+                    Verdict::Allow => sess.allowed_requests += 1,
+                    Verdict::Block => sess.blocked_requests += 1,
+                    Verdict::Declassified => sess.declassified_requests += 1,
+                }
             }
             let inherited_worm = sess.inherited_taint_count > 0;
             let client = sess.client.clone();
 
             g.event_seq += 1;
-            g.total_latency_micros += latency_micros;
-            g.metrics.total_evaluated += 1;
+            if counted {
+                g.total_latency_micros += latency_micros;
+                g.metrics.total_evaluated += 1;
+            }
             match verdict {
-                Verdict::Allow => g.metrics.total_allowed += 1,
+                Verdict::Allow => g.metrics.total_allowed += u64::from(counted),
                 Verdict::Block => {
                     g.metrics.total_blocked += 1;
                     match rule_id {

@@ -67,3 +67,10 @@ path = "fuzz_targets/security_headers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "client_hello"
+path = "fuzz_targets/client_hello.rs"
+test = false
+doc = false
+bench = false

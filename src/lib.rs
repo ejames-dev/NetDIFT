@@ -15,4 +15,9 @@ pub mod proxy;
 pub mod report;
 pub mod store;
 mod tls;
+#[cfg(not(feature = "fuzzing"))]
+mod tunnel;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod tunnel;
 pub mod yamlmini;

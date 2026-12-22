@@ -14,7 +14,7 @@ Both need root to install, `nftables`, `iproute2`, and systemd. The agent must r
 
 ## Before you start
 
-**Agents must use `http://` URLs.** Most clients send `CONNECT` for an `https://` URL, and NetDIFT refuses that with `405` because it could not inspect the traffic. For a service that needs HTTPS, set `upstream_tls: true` on its origin and give the agent the `http://` URL. NetDIFT inspects the request and makes the HTTPS connection itself:
+**Give agents `http://` URLs where you can.** Most clients send `CONNECT` for an `https://` URL, and NetDIFT refuses that by default because it could not inspect the traffic. For a service that needs HTTPS, set `upstream_tls: true` on its origin and give the agent the `http://` URL. NetDIFT inspects the request and makes the HTTPS connection itself:
 
 ```yaml
   - name: "ticket-system"
@@ -28,7 +28,9 @@ Both need root to install, `nftables`, `iproute2`, and systemd. The agent must r
 
 If the service's certificate comes from an internal CA, put that CA in a PEM file and set `server.upstream_ca_file` to its path. Do not open port 443 in the firewall instead. That traffic would skip every NetDIFT check.
 
-**This guide needs a version newer than v0.2.0.** `--dns-upstream` and `upstream_tls` are not in the v0.2.0 release, so build from `main` until the next one.
+Some tools insist on `https://` URLs. For those, set `allow_connect: true` on the origin instead. NetDIFT then checks only the host, and cuts the connection once the agent's taint rules it out. Anything inside goes unseen, so allow it per host and avoid it on the `"*"` entry. Chrome and Edge do not work this way. [CONNECT tunnels](ARCHITECTURE.md#connect-tunnels-srctunnelrs) lists the limits.
+
+**This guide needs a version newer than v0.2.0.** `--dns-upstream`, `upstream_tls`, and `allow_connect` are not in the v0.2.0 release, so build from `main` until the next one.
 
 **Responses are buffered.** NetDIFT reads a whole response before passing it on, up to 4 MiB, and gives up after `server.io_timeout_ms` (10 seconds by default). Streamed responses arrive all at once. Raise the timeout if your model or tools take longer.
 
@@ -171,7 +173,7 @@ Three of these settings close gaps that a network namespace leaves open:
 - `RestrictAddressFamilies` blocks other socket types, such as `AF_VSOCK`, that can reach outside the namespace.
 - `NoNewPrivileges` stops the agent from gaining rights through `sudo` or other setuid programs.
 
-`https_proxy` is set so that HTTPS attempts fail immediately with a clear `405` instead of a confusing network error.
+`https_proxy` is set so that HTTPS attempts that you have not allowed fail immediately with a clear `403` instead of a confusing network error.
 
 Start everything:
 
@@ -289,7 +291,7 @@ For Option B, drop the `NetworkNamespacePath` line, bind the `resolv.conf` path 
 | `curl --noproxy '*' -m 5 http://1.1.1.1/` | Fails to connect |
 | `curl -m 5 http://10.200.0.1:8091/` | Fails to connect (admin console) |
 | `curl -m 5 http://10.200.0.1:22/` | Fails to connect (other host services) |
-| `curl -x http://10.200.0.1:8090 https://example.com/` | `405` from the proxy |
+| `curl -x http://10.200.0.1:8090 https://example.com/` | `403` from the proxy, unless you set `allow_connect` for it |
 | `curl -x http://10.200.0.1:8090 http://api.openai.com/v1/models` | `401` from OpenAI, asking for an API key |
 | `getent ahostsv4 example.com` | The real address |
 | `dig @1.1.1.1 example.com` | Option A: no servers could be reached. Option B: an answer from NetDIFT, because the query is redirected |

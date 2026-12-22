@@ -1,11 +1,14 @@
 //! Bounded HTTP/1.1, MCP, and A2A enforcement proxy server.
 
-use crate::evaluator::{EvalRequest, Evaluator};
+use crate::evaluator::{EvalDecision, EvalRequest, Evaluator};
 use crate::lattice::{Confidentiality, Integrity, SecurityLabel};
 use crate::policy::{normalize_host, OriginRole};
 use crate::provenance::{AGENT_HEADER, DECLASSIFY_HEADER, PROVENANCE_HEADER, SESSION_HEADER};
-use crate::store::{client_key_for, ProtocolKind, Verdict, MAX_SESSION_ID_LEN};
+use crate::store::{
+    client_key_for, ProtocolKind, Verdict, CONNECT_CLOSED_RULE, MAX_SESSION_ID_LEN,
+};
 use crate::tls::{self, TlsStream};
+use crate::tunnel;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
@@ -154,13 +157,14 @@ struct ParsedRequest {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     had_body_header: bool,
+    /// Bytes a client sent after a `CONNECT` request without waiting for the reply.
+    tunnel_data: Vec<u8>,
 }
 
 enum ParseError {
     BadRequest(String),
     HeaderTooLarge(String),
     PayloadTooLarge(String),
-    MethodNotAllowed(String),
     NotImplemented(String),
     RequestTimeout(String),
     Closed,
@@ -206,16 +210,6 @@ fn handle_client(
                 413,
                 "Payload Too Large",
                 "payload_too_large",
-                &msg,
-            );
-            return;
-        }
-        Err(ParseError::MethodNotAllowed(msg)) => {
-            let _ = write_json_error(
-                &mut client,
-                405,
-                "Method Not Allowed",
-                "method_not_allowed",
                 &msg,
             );
             return;
@@ -392,6 +386,21 @@ fn handle_client(
         }
     };
 
+    if req.method == "CONNECT" {
+        let client_key = opts.bind_client_taint.then(|| client_key_for(peer.ip()));
+        run_tunnel(
+            client,
+            socket,
+            req.tunnel_data,
+            evaluator,
+            &eval_req,
+            &decision,
+            client_key.as_deref(),
+            timeout,
+        );
+        return;
+    }
+
     let mut upstream = if req.https {
         let deadline = Instant::now() + timeout;
         match tls::connect(tls_config, &req.target_host, socket, deadline) {
@@ -545,6 +554,169 @@ fn handle_client(
 
     let _ = client.write_all(&final_response);
     let _ = client.flush();
+}
+
+/// Serve an approved `CONNECT` request: verify that the client starts TLS for the approved
+/// host, then relay bytes for as long as policy still allows the tunnel.
+#[allow(clippy::too_many_arguments)]
+fn run_tunnel(
+    mut client: TcpStream,
+    upstream: TcpStream,
+    mut hello: Vec<u8>,
+    evaluator: &Evaluator,
+    req: &EvalRequest,
+    decision: &EvalDecision,
+    client_key: Option<&str>,
+    timeout: Duration,
+) {
+    let started = Instant::now();
+    let store = evaluator.store();
+    let origin = &decision.origin;
+    let label_before = store.current_label(&req.session_id, Utc::now());
+
+    // Refreshes the client floor and joins the origin's label every time, so taint picked up
+    // by any of the client's sessions counts and the labels cannot expire mid-tunnel.
+    let permit = || {
+        let now = Utc::now();
+        if let Some(key) = client_key {
+            if !store.bind_client(&req.session_id, &req.agent_name, key, now) {
+                return Err((
+                    "client_table_saturated",
+                    "Client taint table is saturated with active tainted clients".to_string(),
+                ));
+            }
+        }
+        let (_, label) = evaluator.record_ingress_response(
+            &req.session_id,
+            &req.agent_name,
+            origin,
+            &req.target_host,
+            &req.method,
+            &req.target_path,
+            now,
+        );
+        match evaluator.connect_rule(label, origin, &req.target_host) {
+            Some(blocked) => Err(blocked),
+            None => Ok(()),
+        }
+    };
+    let record = |verdict, rule_id: &str, reason: &str| {
+        let now = Utc::now();
+        store.record_event(
+            &req.session_id,
+            &req.agent_name,
+            decision.effective_protocol,
+            &req.method,
+            &req.target_host,
+            &req.target_path,
+            &origin.name,
+            None,
+            verdict,
+            rule_id,
+            reason,
+            label_before,
+            store.current_label(&req.session_id, now),
+            None,
+            None,
+            0,
+            now,
+        );
+    };
+
+    if let Err((rule_id, reason)) = permit() {
+        record(Verdict::Block, rule_id, &reason);
+        write_blocked_response(
+            &mut client,
+            rule_id,
+            &reason,
+            &req.session_id,
+            &req.agent_name,
+            &origin.name,
+            store.current_label(&req.session_id, Utc::now()),
+        );
+        return;
+    }
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .is_err()
+    {
+        return;
+    }
+
+    let checked = read_client_hello(&mut client, &mut hello, Instant::now() + timeout).map(|h| {
+        h.map_err(|msg| ("connect_handshake_refused", msg))
+            .and_then(|h| {
+                tunnel::check_server_name(&h, &req.target_host)
+                    .map_err(|msg| ("connect_server_name_mismatch", msg))
+            })
+    });
+    let relayed = match checked {
+        Some(Ok(())) => {
+            let idle = evaluator.policy().server.tunnel_idle_timeout_seconds.max(1);
+            tunnel::relay(
+                &client,
+                &upstream,
+                &hello,
+                Duration::from_secs(idle),
+                permit,
+            )
+        }
+        Some(Err((rule_id, msg))) => {
+            let reason = format!("CONNECT tunnel to {} refused: {msg}", req.target_path);
+            record(Verdict::Block, rule_id, &reason);
+            let _ = client.write_all(&tunnel::TLS_ALERT_ACCESS_DENIED);
+            return;
+        }
+        None => tunnel::Relayed {
+            sent: 0,
+            received: 0,
+            refused: None,
+        },
+    };
+
+    let traffic = format!(
+        "after {:.1}s, {} bytes sent and {} bytes received",
+        started.elapsed().as_secs_f64(),
+        relayed.sent,
+        relayed.received
+    );
+    match relayed.refused {
+        Some((rule_id, reason)) => record(
+            Verdict::Block,
+            rule_id,
+            &format!("Tunnel cut {traffic}: {reason}"),
+        ),
+        None => record(
+            Verdict::Allow,
+            CONNECT_CLOSED_RULE,
+            &format!("Tunnel to {} closed {traffic}", req.target_path),
+        ),
+    }
+}
+
+/// Read into `buf` until it holds a complete ClientHello. Returns `None` if the client goes
+/// away or stalls first, and an inner error if what it sent is unacceptable.
+fn read_client_hello(
+    client: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+) -> Option<Result<tunnel::ClientHello, String>> {
+    let mut tmp = [0u8; 4096];
+    loop {
+        match tunnel::parse_client_hello(buf) {
+            Ok(Some(hello)) => return Some(Ok(hello)),
+            Err(msg) => return Some(Err(msg)),
+            Ok(None) if buf.len() > tunnel::MAX_CLIENT_HELLO_BYTES => {
+                return Some(Err("TLS ClientHello is too large".to_string()));
+            }
+            Ok(None) => {}
+        }
+        client.apply_deadline(deadline).ok()?;
+        match client.read(&mut tmp) {
+            Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+            _ => return None,
+        }
+    }
 }
 
 fn default_or(raw: &str, fallback: &str) -> String {
@@ -750,12 +922,6 @@ fn read_and_parse_request<S: DeadlineStream>(
         return Err(ParseError::BadRequest("invalid HTTP method".to_string()));
     }
     let method = method_raw.to_ascii_uppercase();
-    if method == "CONNECT" {
-        return Err(ParseError::MethodNotAllowed(
-            "opaque CONNECT tunneling is disabled; use HTTP proxy requests for DIFT inspection"
-                .to_string(),
-        ));
-    }
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(ParseError::BadRequest(format!(
             "unsupported HTTP version {version:?}"
@@ -883,6 +1049,44 @@ fn read_and_parse_request<S: DeadlineStream>(
         ));
     }
 
+    if method == "CONNECT" {
+        if !content_lengths.is_empty() || saw_transfer_encoding_header {
+            return Err(ParseError::BadRequest(
+                "CONNECT requests cannot have a body".to_string(),
+            ));
+        }
+        // Port 0 never parses, so it marks a target without an explicit port.
+        let (target_host, target_port) = parse_authority(target_raw, 0)?;
+        if target_port == 0 {
+            return Err(ParseError::BadRequest(
+                "CONNECT target must be host:port".to_string(),
+            ));
+        }
+        if let Some(host_hdr) = host_headers.first().filter(|h| !h.is_empty()) {
+            let (hdr_host, _) = parse_authority(host_hdr, target_port)?;
+            if hdr_host != target_host {
+                return Err(ParseError::BadRequest(format!(
+                    "Host header ({hdr_host}) does not match CONNECT target ({target_host})"
+                )));
+            }
+        }
+        let authority = format_host_header(&target_host, target_port, 0);
+        return Ok(ParsedRequest {
+            method,
+            https: false,
+            target_host,
+            target_port,
+            host_header: authority.clone(),
+            target_path: authority.clone(),
+            query_string: None,
+            forward_path_and_query: authority,
+            headers,
+            body: Vec::new(),
+            had_body_header: false,
+            tunnel_data: buf[header_end + 4..].to_vec(),
+        });
+    }
+
     // Resolve target host, port, path, and query string from absolute-form or origin-form.
     let ParsedTarget {
         https,
@@ -932,6 +1136,7 @@ fn read_and_parse_request<S: DeadlineStream>(
         headers,
         body,
         had_body_header,
+        tunnel_data: Vec::new(),
     })
 }
 
@@ -2477,12 +2682,13 @@ mod tests {
         );
         assert!(r_large.starts_with("HTTP/1.1 413 Payload Too Large"));
 
-        // CONNECT tunneling returns 405 Method Not Allowed
+        // CONNECT is refused unless the origin opts in
         let r_connect = send_raw_http(
             proxy_addr,
             "CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
         );
-        assert!(r_connect.starts_with("HTTP/1.1 405 Method Not Allowed"));
+        assert!(r_connect.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(r_connect.contains("connect_not_allowed"));
 
         // ConnectionPermit strictly caps active connections and releases on Drop
         let counter = Arc::new(AtomicUsize::new(0));
@@ -2854,5 +3060,300 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(empty.contains("contains no certificates"), "{empty}");
         assert!(tls::client_config(&path.to_string_lossy()).is_err());
+    }
+
+    fn spawn_connect_proxy(
+        upstream: SocketAddr,
+        edit: impl FnOnce(&mut PolicyConfig),
+    ) -> (SocketAddr, Arc<Evaluator>) {
+        let mut policy = PolicyConfig::default();
+        policy.server.io_timeout_ms = 1500;
+        for origin in &mut policy.origins {
+            origin.allow_connect = true;
+        }
+        edit(&mut policy);
+        let codec = Arc::new(ProvenanceCodec::new(b"netdift-connect-test-secret!!", 8).unwrap());
+        let eval = Arc::new(Evaluator::new(
+            Arc::new(policy),
+            codec,
+            SessionStore::new(120, 500),
+        ));
+        let hosts = [
+            "site.example",
+            "api.openai.com",
+            "vault.internal",
+            "ci.internal",
+            "mcp.internal",
+        ];
+        let opts = ProxyOptions {
+            host_overrides: hosts
+                .iter()
+                .map(|h| (h.to_string(), upstream.to_string()))
+                .collect(),
+            bind_client_taint: true,
+            ..ProxyOptions::default()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, _) = spawn_proxy_server("127.0.0.1:0", Arc::clone(&eval), opts, stop).unwrap();
+        (addr, eval)
+    }
+
+    /// Echo server that also records everything it receives.
+    fn spawn_echo_server() -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let (mut socket, log) = (socket.unwrap(), Arc::clone(&log));
+                thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = socket.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        log.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if socket.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Send CONNECT and return the socket with the response head, read byte by byte so no
+    /// tunnel data is swallowed.
+    fn open_tunnel(proxy: SocketAddr, target: &str, extra: &[u8]) -> (TcpStream, String) {
+        let mut socket = TcpStream::connect(proxy).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request =
+            format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").into_bytes();
+        request.extend_from_slice(extra);
+        socket.write_all(&request).unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while find_double_crlf(&head).is_none() && socket.read(&mut byte).unwrap_or(0) == 1 {
+            head.push(byte[0]);
+        }
+        if !head.starts_with(b"HTTP/1.1 200") {
+            let _ = socket.read_to_end(&mut head);
+        }
+        (socket, String::from_utf8_lossy(&head).into_owned())
+    }
+
+    fn events(eval: &Evaluator) -> Vec<(String, Verdict, String)> {
+        eval.store()
+            .snapshot(Utc::now())
+            .recent_events
+            .into_iter()
+            .map(|e| (e.rule_id, e.verdict, e.reason))
+            .collect()
+    }
+
+    fn wait_for_rule(eval: &Evaluator, rule: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some((_, _, reason)) = events(eval).into_iter().find(|e| e.0 == rule) {
+                return reason;
+            }
+            assert!(Instant::now() < deadline, "no {rule}: {:?}", events(eval));
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn connect_tunnel_carries_tls_and_is_audited_as_uninspected() {
+        let (up, pem, seen) = spawn_tls_server("site.example", None, TlsReply::Complete);
+        let (proxy, eval) = spawn_connect_proxy(up, |_| {});
+        let ca = std::env::temp_dir().join(format!("netdift-tunnel-{}.pem", std::process::id()));
+        std::fs::write(&ca, pem).unwrap();
+        let config = tls::client_config(&ca.to_string_lossy()).unwrap();
+        std::fs::remove_file(&ca).unwrap();
+
+        let (socket, head) = open_tunnel(proxy, "site.example:443", b"");
+        assert_eq!(head, "HTTP/1.1 200 Connection Established\r\n\r\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = tls::connect(&config, "site.example", socket, deadline).unwrap();
+        stream
+            .write_all(b"GET /inside HTTP/1.1\r\nHost: site.example\r\n\r\n")
+            .unwrap();
+        let mut body = String::new();
+        stream.read_to_string(&mut body).unwrap();
+        assert!(body.ends_with("over-tls"), "{body}");
+        assert!(seen.lock().unwrap()[0].starts_with("GET /inside"));
+        drop(stream);
+
+        let closed = wait_for_rule(&eval, "connect_closed");
+        assert!(closed.contains("site.example:443"), "{closed}");
+        assert!(!closed.contains(" 0 bytes"), "{closed}");
+        let opened = wait_for_rule(&eval, "allow_connect_uninspected");
+        assert!(opened.contains("not inspected"), "{opened}");
+        let snapshot = eval.store().snapshot(Utc::now());
+        assert_eq!(snapshot.metrics.total_evaluated, 1);
+        assert_eq!(snapshot.metrics.total_allowed, 1);
+        assert_eq!(snapshot.sessions[0].label.integrity, Integrity::Untrusted);
+    }
+
+    #[test]
+    fn connect_is_refused_by_policy_taint_and_malformed_requests() {
+        let (up, seen) = spawn_echo_server();
+        let status = |proxy, target: &str| open_tunnel(proxy, target, b"").1;
+
+        let (off, _) = spawn_connect_proxy(up, |p| {
+            p.origins.iter_mut().for_each(|o| o.allow_connect = false)
+        });
+        assert!(status(off, "site.example:443").contains("connect_not_allowed"));
+
+        let (proxy, _) = spawn_connect_proxy(up, |_| {});
+        assert!(status(proxy, "mcp.internal:443").contains("connect_requires_inspection"));
+        for bad in [
+            "site.example",
+            "site.example:0",
+            "http://site.example:443/",
+            "/",
+        ] {
+            assert!(status(proxy, bad).starts_with("HTTP/1.1 400"), "{bad}");
+        }
+        for headers in [
+            "Host: other.example:443\r\n",
+            "Content-Length: 5\r\n",
+            "Transfer-Encoding: chunked\r\n",
+        ] {
+            let request = format!("CONNECT site.example:443 HTTP/1.1\r\n{headers}\r\n");
+            let resp = send_raw_http(proxy, &request);
+            assert!(resp.starts_with("HTTP/1.1 400"), "{headers}: {resp}");
+        }
+
+        // A name that is not overridden goes through the private-address check.
+        assert!(status(proxy, &up.to_string()).contains("ssrf_private_ip_block"));
+
+        let join = |eval: &Evaluator, label| {
+            let now = Utc::now();
+            eval.store().join_label(
+                "default-session",
+                "a",
+                label,
+                "t",
+                "t",
+                "GET",
+                "/",
+                None,
+                0,
+                "t",
+                now,
+            );
+        };
+        let (proxy, eval) = spawn_connect_proxy(up, |_| {});
+        join(
+            &eval,
+            SecurityLabel::new(Integrity::Untrusted, Confidentiality::Public),
+        );
+        assert!(status(proxy, "ci.internal:443").contains("biba_control_plane_write"));
+        assert!(status(proxy, "site.example:443").starts_with("HTTP/1.1 200"));
+
+        let (proxy, eval) = spawn_connect_proxy(up, |_| {});
+        join(
+            &eval,
+            SecurityLabel::new(Integrity::Trusted, Confidentiality::Confidential),
+        );
+        // Reading the external site would complete the trifecta, so the tunnel never opens.
+        assert!(status(proxy, "site.example:443").contains("trifecta_egress_lock"));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_tunnel_is_cut_before_leaking_data_read_after_it_opened() {
+        let (up, seen) = spawn_echo_server();
+        let (proxy, eval) = spawn_connect_proxy(up, |_| {});
+        let hello = crate::tunnel::tests::real_client_hello("site.example");
+        let (mut tunnel, head) = open_tunnel(proxy, "site.example:443", &hello);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let mut echoed = vec![0u8; hello.len()];
+        tunnel.read_exact(&mut echoed).unwrap();
+        assert_eq!(echoed, hello);
+
+        // The secret is read under another session ID, which must not matter.
+        let store = eval.store();
+        let now = Utc::now();
+        assert!(store.bind_client("other-session", "a", "loopback", now));
+        store.join_label(
+            "other-session",
+            "a",
+            SecurityLabel::new(Integrity::Trusted, Confidentiality::Confidential),
+            "vault",
+            "vault.internal",
+            "GET",
+            "/",
+            None,
+            0,
+            "read a secret",
+            now,
+        );
+
+        tunnel.write_all(b"the-secret").unwrap();
+        let mut rest = Vec::new();
+        let _ = tunnel.read_to_end(&mut rest);
+        assert!(rest.is_empty());
+        let reason = wait_for_rule(&eval, "trifecta_egress_lock");
+        assert!(reason.contains("Tunnel cut"), "{reason}");
+        assert_eq!(*seen.lock().unwrap(), hello);
+    }
+
+    #[test]
+    fn tunnels_must_start_tls_for_the_approved_host() {
+        let (up, seen) = spawn_echo_server();
+        let (proxy, eval) = spawn_connect_proxy(up, |_| {});
+        let other = crate::tunnel::tests::real_client_hello("attacker.example");
+        for (data, rule) in [
+            (other.as_slice(), "connect_server_name_mismatch"),
+            (b"SSH-2.0-client\r\n", "connect_handshake_refused"),
+        ] {
+            let (mut tunnel, _) = open_tunnel(proxy, "api.openai.com:443", data);
+            let mut reply = Vec::new();
+            let _ = tunnel.read_to_end(&mut reply);
+            assert_eq!(reply, tunnel::TLS_ALERT_ACCESS_DENIED);
+            wait_for_rule(&eval, rule);
+        }
+
+        // A client that never sends a full handshake is dropped at the I/O timeout.
+        let started = Instant::now();
+        let (mut tunnel, _) = open_tunnel(proxy, "api.openai.com:443", &other[..20]);
+        assert_eq!(tunnel.read(&mut [0]).unwrap_or(0), 0);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tunnels_relay_bulk_data_and_close_when_idle() {
+        let (up, _) = spawn_echo_server();
+        let (proxy, eval) = spawn_connect_proxy(up, |p| p.server.tunnel_idle_timeout_seconds = 1);
+        let hello = crate::tunnel::tests::real_client_hello("site.example");
+        let (mut tunnel, _) = open_tunnel(proxy, "site.example:443", &hello);
+        let mut echoed = vec![0u8; hello.len()];
+        tunnel.read_exact(&mut echoed).unwrap();
+
+        let data: Vec<u8> = (0..8_000_000u32).map(|i| (i % 251) as u8).collect();
+        let mut writer = tunnel.try_clone().unwrap();
+        let sent = data.clone();
+        let handle = thread::spawn(move || writer.write_all(&sent).unwrap());
+        let mut received = vec![0u8; data.len()];
+        tunnel.read_exact(&mut received).unwrap();
+        handle.join().unwrap();
+        assert!(received == data);
+
+        let idle_from = Instant::now();
+        assert_eq!(tunnel.read(&mut [0]).unwrap_or(0), 0);
+        let waited = idle_from.elapsed();
+        assert!(
+            waited > Duration::from_millis(700) && waited < Duration::from_secs(4),
+            "{waited:?}"
+        );
+        let total = format!("{} bytes sent", data.len() + hello.len());
+        assert!(wait_for_rule(&eval, "connect_closed").contains(&total));
     }
 }

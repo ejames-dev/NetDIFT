@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use std::sync::Arc;
 use std::time::Instant;
 
+const CONNECT_METHOD: &str = "CONNECT";
 const MAX_MCP_INSPECT_BYTES: usize = 1024 * 1024;
 const MAX_MCP_BATCH_LEN: usize = 256;
 const HIGH_ENTROPY_MIN_LEN: usize = 16;
@@ -356,6 +357,7 @@ impl Evaluator {
 
         // Fail-closed mutating check: anything outside GET/HEAD/OPTIONS, OR any non-empty body.
         let mutating = is_mutating_request(&req.method, body);
+        let is_connect = req.method.trim().eq_ignore_ascii_case(CONNECT_METHOD);
         let effective_query = req
             .query_string
             .as_deref()
@@ -365,13 +367,13 @@ impl Evaluator {
         // Inspect MCP payload (batch-aware) when body is present or origin is an MCP server.
         let mcp_inspection = body.map(inspect_mcp_body);
         let mut effective_mcp_tool = req.mcp_tool.clone();
-        let mut allow_declassification = true;
+        // A tunnel is not the single, scoped request a declassification token approves.
+        let mut allow_declassification = !is_connect;
 
         // Step 4: Deterministic capability-attenuation rule chain.
-        let blocked_rule: Option<(&'static str, String)> = if self
-            .policy
-            .enforcement
-            .block_privileged_mcp_when_untrusted
+        let blocked_rule: Option<(&'static str, String)> = if is_connect {
+            self.connect_rule(current_label, &origin, &req.target_host)
+        } else if self.policy.enforcement.block_privileged_mcp_when_untrusted
             && current_label.integrity >= Integrity::Untrusted
             && (origin.role == OriginRole::McpServer || req.mcp_tool.is_some())
         {
@@ -484,67 +486,31 @@ impl Evaluator {
         };
 
         let blocked_rule = blocked_rule.or_else(|| {
-            if self
-                .policy
-                .enforcement
-                .block_control_plane_writes_when_untrusted
-                && current_label.integrity >= Integrity::Untrusted
-                && origin.role == OriginRole::ControlPlane
-                && mutating
-            {
-                Some((
-                    "biba_control_plane_write",
-                    format!(
-                        "Biba integrity attenuation: untrusted session {} cannot issue mutating {} to control plane {} ({})",
-                        current_label, req.method, origin.name, req.target_host
-                    ),
-                ))
-            } else if self.policy.enforcement.block_trifecta_egress
-                && current_label.is_lethal_trifecta()
-                && !origin.allow_egress_in_trifecta
-            {
-                Some((
-                    "trifecta_egress_lock",
-                    format!(
-                        "Lethal Trifecta egress lock: session holds {} and origin {} ({}) is not permitted in trifecta",
-                        current_label, origin.name, req.target_host
-                    ),
-                ))
-            } else if self
-                .policy
-                .enforcement
-                .block_external_writes_when_confidential
-                && current_label.confidentiality >= Confidentiality::Confidential
-                && origin.role == OriginRole::External
-                && mutating
-            {
-                Some((
-                    "confidential_external_write",
-                    format!(
-                        "Bell-LaPadula confidentiality lock: confidential session {} cannot send mutating {} to external origin {} ({})",
-                        current_label, req.method, origin.name, req.target_host
-                    ),
-                ))
-            } else if self.policy.enforcement.detect_query_exfiltration
-                && current_label.confidentiality >= Confidentiality::Confidential
-                && origin.role == OriginRole::External
-            {
-                detect_url_exfiltration(&req.target_path, effective_query).map(|detail| {
-                    (
-                        "query_exfil_block",
-                        format!(
-                            "Bell-LaPadula query/path exfiltration guard: confidential session {} blocked on external origin {} ({}): {}",
-                            current_label, origin.name, req.target_host, detail
-                        ),
-                    )
-                })
-            } else {
-                None
+            if is_connect {
+                return None;
             }
+            self.origin_rule(
+                current_label,
+                &origin,
+                &req.method,
+                &req.target_host,
+                &req.target_path,
+                effective_query,
+                mutating,
+            )
         });
 
         // Step 5: Single-use, strictly scoped human declassification checkpoint.
         let (mut verdict, mut rule_id, mut reason, declassified_by) = match blocked_rule {
+            None if is_connect => (
+                Verdict::Allow,
+                "allow_connect_uninspected".to_string(),
+                format!(
+                    "Allowed CONNECT tunnel to {} ({}) under label {}; the traffic inside is not inspected",
+                    origin.name, req.target_path, current_label
+                ),
+                None,
+            ),
             None => (
                 Verdict::Allow,
                 "allow_policy".to_string(),
@@ -561,7 +527,7 @@ impl Evaluator {
                             Verdict::Block,
                             blk_rule.to_string(),
                             format!(
-                                "{blk_reason}; declassification rejected for batch or uninspectable MCP payload"
+                                "{blk_reason}; declassification rejected for a CONNECT tunnel or a batch or uninspectable MCP payload"
                             ),
                             None,
                         )
@@ -703,6 +669,110 @@ impl Evaluator {
             outbound_provenance_header,
             effective_protocol,
         }
+    }
+
+    /// Rules that depend only on the session label, the origin, and the request line.
+    #[allow(clippy::too_many_arguments)]
+    fn origin_rule(
+        &self,
+        label: SecurityLabel,
+        origin: &OriginRule,
+        method: &str,
+        host: &str,
+        path: &str,
+        query: Option<&str>,
+        mutating: bool,
+    ) -> Option<(&'static str, String)> {
+        if self
+            .policy
+            .enforcement
+            .block_control_plane_writes_when_untrusted
+            && label.integrity >= Integrity::Untrusted
+            && origin.role == OriginRole::ControlPlane
+            && mutating
+        {
+            Some((
+                    "biba_control_plane_write",
+                    format!(
+                        "Biba integrity attenuation: untrusted session {} cannot issue mutating {} to control plane {} ({})",
+                        label, method, origin.name, host
+                    ),
+                ))
+        } else if self.policy.enforcement.block_trifecta_egress
+            && label.is_lethal_trifecta()
+            && !origin.allow_egress_in_trifecta
+        {
+            Some((
+                    "trifecta_egress_lock",
+                    format!(
+                        "Lethal Trifecta egress lock: session holds {} and origin {} ({}) is not permitted in trifecta",
+                        label, origin.name, host
+                    ),
+                ))
+        } else if self
+            .policy
+            .enforcement
+            .block_external_writes_when_confidential
+            && label.confidentiality >= Confidentiality::Confidential
+            && origin.role == OriginRole::External
+            && mutating
+        {
+            Some((
+                    "confidential_external_write",
+                    format!(
+                        "Bell-LaPadula confidentiality lock: confidential session {} cannot send mutating {} to external origin {} ({})",
+                        label, method, origin.name, host
+                    ),
+                ))
+        } else if self.policy.enforcement.detect_query_exfiltration
+            && label.confidentiality >= Confidentiality::Confidential
+            && origin.role == OriginRole::External
+        {
+            detect_url_exfiltration(path, query).map(|detail| {
+                    (
+                        "query_exfil_block",
+                        format!(
+                            "Bell-LaPadula query/path exfiltration guard: confidential session {} blocked on external origin {} ({}): {}",
+                            label, origin.name, host, detail
+                        ),
+                    )
+                })
+        } else {
+            None
+        }
+    }
+
+    /// Return the rule that forbids a `CONNECT` tunnel to `origin`, if any.
+    ///
+    /// A tunnel can read and write at any time, so it counts as a write and is judged
+    /// against the label the session will hold once it has read from the origin. The proxy
+    /// repeats this check while the tunnel is open.
+    pub fn connect_rule(
+        &self,
+        label: SecurityLabel,
+        origin: &OriginRule,
+        host: &str,
+    ) -> Option<(&'static str, String)> {
+        if !origin.allow_connect {
+            return Some((
+                "connect_not_allowed",
+                format!(
+                    "CONNECT is not allowed for origin {} ({host}) because the traffic inside cannot be inspected; use an http:// URL with upstream_tls: true, or set allow_connect: true",
+                    origin.name
+                ),
+            ));
+        }
+        if matches!(origin.role, OriginRole::McpServer | OriginRole::PeerAgent) {
+            return Some((
+                "connect_requires_inspection",
+                format!(
+                    "CONNECT is never allowed for MCP servers and peer agents, including {} ({host}), because their rules depend on reading each request",
+                    origin.name
+                ),
+            ));
+        }
+        let label = label.join(origin.label());
+        self.origin_rule(label, origin, CONNECT_METHOD, host, "", None, true)
     }
 
     /// Monotonically join the origin's security label into the session upon receiving
