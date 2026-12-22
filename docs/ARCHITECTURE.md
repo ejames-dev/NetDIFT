@@ -169,21 +169,39 @@ Limits to plan for:
 
 ## 6. HTTPS to Upstream Servers (`src/tls.rs`)
 
-The proxy inspects a request in plain HTTP, then makes the TLS connection to the upstream server itself. There are two ways to ask for it:
+The proxy inspects a request in plain HTTP, then makes the TLS connection to the upstream server itself. This is how each kind of request is handled:
 
 | Request | Result |
 | :--- | :--- |
 | `http://` to an origin with `upstream_tls: true` | Sent over TLS. Port 80 becomes 443, and any other port is kept |
 | `https://` as an absolute proxy target | Sent over TLS, port 443 by default |
-| `CONNECT` | Refused with `405`, because the proxy could not inspect the traffic inside |
+| `CONNECT` | Refused with `403`, unless the origin sets `allow_connect: true`. See [CONNECT tunnels](#connect-tunnels-srctunnelrs) |
 
-Most HTTP clients send `CONNECT` when given an `https://` URL and a proxy, so `upstream_tls` with an `http://` URL is the usual route.
+Most HTTP clients send `CONNECT` when given an `https://` URL and a proxy, so `upstream_tls` with an `http://` URL is the way to keep requests inspected.
 
 - **The same rules apply.** Policy, taint, and declassification checks run before any connection is made, and the private-address check applies to TLS connections too.
 - **Certificates are always checked**, including name and expiry, against Mozilla's root certificates and any in `server.upstream_ca_file`. The proxy does not start if that file is unreadable or contains no certificates. The operating system's certificate store is not used, and there is no setting to turn checks off.
 - **No plaintext fallback.** A failed handshake returns `502` with `upstream_tls_error`. A response cut off before it is complete is also an error.
 - **Revocation is not checked** (neither OCSP nor CRLs).
 - **The agent's side is still plain HTTP.** Credentials travel unencrypted between the agent and the proxy, so keep that link on one machine or an isolated network.
+
+### CONNECT tunnels (`src/tunnel.rs`)
+
+With `allow_connect: true` on an origin, a client can use a normal `https://` URL and NetDIFT relays the encrypted bytes. It sees the host, the port, and how much data moved, and nothing else. Prefer `upstream_tls` where the client can use an `http://` URL.
+
+- **A tunnel counts as a write.** NetDIFT cannot tell a read from a write inside it, so the rules for writes apply. They are checked against the label the session will have after reading from the origin. For example, a session holding confidential data cannot open a tunnel to an external site, although it could send that site a plain `GET`.
+- **The check repeats while the tunnel is open**, before each piece of data is passed on in either direction. If the agent reads a secret after opening a tunnel, even under another session ID when client binding is on, the tunnel is cut before anything more leaves.
+- **The TLS handshake must name the approved host.** Many sites share one CDN address, so otherwise a tunnel to an approved host could reach a different site. Traffic that is not TLS is refused, and so is a handshake with Encrypted Client Hello, because it can hide the real name. Rules: `connect_server_name_mismatch` and `connect_handshake_refused`.
+- **MCP servers and peer agents are excluded**, because their rules depend on reading each request.
+- **Declassification tokens do not work for tunnels.** A token approves one request, and a tunnel can carry any number.
+- **Audit.** `allow_connect_uninspected` is recorded on opening and `connect_closed`, with byte counts, on closing. A tunnel that is cut is recorded as blocked under the rule that cut it.
+
+Limits to plan for:
+
+- NetDIFT cannot see the `Host` header inside the tunnel. If a CDN serves a different site from the one in the handshake, NetDIFT will not notice. Most large CDNs reject this.
+- NetDIFT does not check the server's certificate for a tunnel. The client does.
+- Chrome and Edge always send Encrypted Client Hello, so they do not work through tunnels.
+- Each open tunnel uses one of the `server.max_connections` slots (64 by default) until it closes or has been idle for `server.tunnel_idle_timeout_seconds` (300 by default).
 
 ---
 

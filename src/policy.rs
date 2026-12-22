@@ -54,6 +54,9 @@ pub struct ServerConfig {
     /// internal CA. Mozilla's root certificates are always trusted.
     #[serde(default)]
     pub upstream_ca_file: String,
+    /// Close a `CONNECT` tunnel after this long with no data in either direction.
+    #[serde(default = "default_tunnel_idle_timeout_seconds")]
+    pub tunnel_idle_timeout_seconds: u64,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -80,6 +83,10 @@ impl std::fmt::Debug for ServerConfig {
                 &self.declassification_ttl_seconds,
             )
             .field("upstream_ca_file", &self.upstream_ca_file)
+            .field(
+                "tunnel_idle_timeout_seconds",
+                &self.tunnel_idle_timeout_seconds,
+            )
             .finish()
     }
 }
@@ -98,6 +105,7 @@ impl Default for ServerConfig {
             max_provenance_hops: default_max_provenance_hops(),
             declassification_ttl_seconds: default_declassification_ttl_seconds(),
             upstream_ca_file: String::new(),
+            tunnel_idle_timeout_seconds: default_tunnel_idle_timeout_seconds(),
         }
     }
 }
@@ -132,6 +140,10 @@ pub struct OriginRule {
     /// to a proxy in a form it can inspect, so this lets them reach HTTPS-only services.
     #[serde(default)]
     pub upstream_tls: bool,
+    /// Accept `CONNECT` tunnels to this origin. NetDIFT checks the host but cannot see the
+    /// requests inside, so this is refused for roles whose rules depend on reading them.
+    #[serde(default)]
+    pub allow_connect: bool,
 }
 
 impl OriginRule {
@@ -342,6 +354,20 @@ impl PolicyConfig {
         if self.server.declassification_ttl_seconds > 86_400 {
             self.server.declassification_ttl_seconds = 86_400;
         }
+        if self.server.tunnel_idle_timeout_seconds == 0 {
+            self.server.tunnel_idle_timeout_seconds = 300;
+        }
+        if self.server.tunnel_idle_timeout_seconds > 86_400 {
+            self.server.tunnel_idle_timeout_seconds = 86_400;
+        }
+        if let Some(origin) = self.origins.iter().find(|o| {
+            o.allow_connect && matches!(o.role, OriginRole::McpServer | OriginRole::PeerAgent)
+        }) {
+            return Err(format!(
+                "origin {:?}: allow_connect cannot be used with role mcp_server or peer_agent, because their rules depend on reading each request",
+                origin.name
+            ));
+        }
         if !self.telemetry.otlp_endpoint.is_empty() {
             crate::otlp::parse_endpoint(&self.telemetry.otlp_endpoint)
                 .map_err(|e| format!("invalid telemetry.otlp_endpoint: {e}"))?;
@@ -429,6 +455,7 @@ impl PolicyConfig {
             role: OriginRole::External,
             allow_egress_in_trifecta: false,
             upstream_tls: false,
+            allow_connect: false,
         }
     }
 
@@ -541,6 +568,9 @@ fn default_max_provenance_hops() -> u8 {
 fn default_declassification_ttl_seconds() -> u64 {
     300
 }
+fn default_tunnel_idle_timeout_seconds() -> u64 {
+    300
+}
 fn default_true() -> bool {
     true
 }
@@ -611,6 +641,7 @@ fn default_origins() -> Vec<OriginRule> {
             role: OriginRole::ControlPlane,
             allow_egress_in_trifecta: false,
             upstream_tls: false,
+            allow_connect: false,
         },
         OriginRule {
             name: "internal-cicd".to_string(),
@@ -625,6 +656,7 @@ fn default_origins() -> Vec<OriginRule> {
             role: OriginRole::ControlPlane,
             allow_egress_in_trifecta: false,
             upstream_tls: false,
+            allow_connect: false,
         },
         OriginRule {
             name: "internal-mcp-admin".to_string(),
@@ -634,6 +666,7 @@ fn default_origins() -> Vec<OriginRule> {
             role: OriginRole::McpServer,
             allow_egress_in_trifecta: false,
             upstream_tls: false,
+            allow_connect: false,
         },
         OriginRule {
             name: "peer-agents".to_string(),
@@ -646,6 +679,7 @@ fn default_origins() -> Vec<OriginRule> {
             role: OriginRole::PeerAgent,
             allow_egress_in_trifecta: true,
             upstream_tls: false,
+            allow_connect: false,
         },
         OriginRule {
             name: "internal-docs".to_string(),
@@ -655,6 +689,7 @@ fn default_origins() -> Vec<OriginRule> {
             role: OriginRole::Standard,
             allow_egress_in_trifecta: true,
             upstream_tls: false,
+            allow_connect: false,
         },
         OriginRule {
             name: "llm-inference-api".to_string(),
@@ -668,6 +703,7 @@ fn default_origins() -> Vec<OriginRule> {
             role: OriginRole::Standard,
             allow_egress_in_trifecta: true,
             upstream_tls: true,
+            allow_connect: false,
         },
         OriginRule {
             name: "public-github".to_string(),
@@ -681,6 +717,7 @@ fn default_origins() -> Vec<OriginRule> {
             role: OriginRole::External,
             allow_egress_in_trifecta: false,
             upstream_tls: false,
+            allow_connect: false,
         },
         OriginRule {
             name: "external-webhooks-and-web".to_string(),
@@ -690,6 +727,7 @@ fn default_origins() -> Vec<OriginRule> {
             role: OriginRole::External,
             allow_egress_in_trifecta: false,
             upstream_tls: false,
+            allow_connect: false,
         },
     ]
 }
@@ -717,6 +755,23 @@ mod tests {
         assert!(!cfg.is_mcp_privileged("read_file"));
         assert!(cfg.is_mcp_privileged("deploy_release"));
         assert!(cfg.is_mcp_privileged("unknown_dangerous_tool"));
+    }
+
+    #[test]
+    fn connect_is_off_by_default_and_rejected_for_inspected_roles() {
+        let mut policy = PolicyConfig::default();
+        assert!(policy.origins.iter().all(|o| !o.allow_connect));
+        for (role, valid) in [
+            (OriginRole::External, true),
+            (OriginRole::Standard, true),
+            (OriginRole::ControlPlane, true),
+            (OriginRole::McpServer, false),
+            (OriginRole::PeerAgent, false),
+        ] {
+            policy.origins[0].allow_connect = true;
+            policy.origins[0].role = role;
+            assert_eq!(policy.validate().is_ok(), valid, "{role:?}");
+        }
     }
 
     #[test]

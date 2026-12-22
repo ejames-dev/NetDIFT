@@ -13,13 +13,17 @@ server:
   declassification_ttl_seconds: 300
   # PEM file of extra CAs to trust for upstream TLS, such as an internal CA.
   upstream_ca_file: ""
+  # Close a CONNECT tunnel after this long with no data in either direction.
+  tunnel_idle_timeout_seconds: 300
 
 # Classify network origins along the 2D Epistemic Lattice:
 #   Integrity (Biba):         trusted | semi_trusted | untrusted
 #   Confidentiality (BLP):    public  | internal     | confidential
 #   Role:                     standard | control_plane | peer_agent | mcp_server | external
 # Set upstream_tls: true to reach an origin over TLS (port 443 by default) when the agent
-# requests it with http://.
+# requests it with http://. NetDIFT inspects these requests.
+# Set allow_connect: true to accept CONNECT tunnels, which most clients use for https:// URLs.
+# NetDIFT checks the host but cannot see what is inside.
 origins:
   - name: "internal-vault"
     host_patterns:

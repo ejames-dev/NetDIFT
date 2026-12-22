@@ -20,6 +20,7 @@ jobs:
         target:
           - http_request
           - http_response
+          - client_hello
           - dns_query
           - dns_reply
           - policy_yaml
