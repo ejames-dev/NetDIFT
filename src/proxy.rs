@@ -345,7 +345,7 @@ fn handle_client(
         return;
     }
 
-    if decision.origin.upstream_tls && !req.https {
+    if decision.origin.upstream_tls && !req.https && req.method != "CONNECT" {
         req.https = true;
         if req.target_port == HTTP_PORT {
             req.target_port = HTTPS_PORT;
@@ -3231,6 +3231,13 @@ mod tests {
 
         // A name that is not overridden goes through the private-address check.
         assert!(status(proxy, &up.to_string()).contains("ssrf_private_ip_block"));
+
+        // upstream_tls upgrades plain requests, and must not move a tunnel to another port.
+        let (upgrading, _) = spawn_connect_proxy(up, |p| {
+            p.origins.iter_mut().for_each(|o| o.upstream_tls = true)
+        });
+        let resp = status(upgrading, "127.0.0.1:80");
+        assert!(resp.contains("(127.0.0.1:80)"), "{resp}");
 
         let join = |eval: &Evaluator, label| {
             let now = Utc::now();
