@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - **DNS forwarding (`src/dns_forward.rs`):** `netdift serve --dns-upstream <ip[:port]>` (or `dns.upstream` in the policy) resolves allowed queries through an upstream server instead of answering `127.0.0.1`. Outbound queries are rebuilt from the name, type, and class alone. `TXT` and other types outside a short list are refused (`dns_type_not_forwarded`), and external names that resolve to private addresses are blocked (`dns_private_ip_block`). Forwarding is off by default. A new `dns_reply` fuzz target covers upstream replies.
+- **Deployment guide (`docs/DEPLOYMENT.md`):** How to make NetDIFT an agent's only network path on Linux, using a network namespace or per-user `nftables` rules, with systemd units, a setup for reaching a hosted model, and checks to confirm nothing bypasses it.
 
 ## [0.2.0] - 2026-12-22
 
