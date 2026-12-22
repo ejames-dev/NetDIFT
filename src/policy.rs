@@ -167,6 +167,10 @@ pub struct DnsPolicy {
     pub max_qname_length: usize,
     #[serde(default = "default_dns_allowlist")]
     pub allowlisted_domains: Vec<String>,
+    /// Resolver that answers allowed queries, as `ip:port` or a bare IP (port 53). When empty,
+    /// the guard forwards nothing and answers every allowed `A` query with `127.0.0.1`.
+    #[serde(default)]
+    pub upstream: String,
 }
 
 impl Default for DnsPolicy {
@@ -177,6 +181,7 @@ impl Default for DnsPolicy {
             max_label_length: default_max_label_length(),
             max_qname_length: default_max_qname_length(),
             allowlisted_domains: default_dns_allowlist(),
+            upstream: String::new(),
         }
     }
 }
@@ -332,6 +337,21 @@ impl PolicyConfig {
         }
         if self.telemetry.max_events_in_memory > 20_000 {
             self.telemetry.max_events_in_memory = 20_000;
+        }
+        if !self.dns.upstream.is_empty() {
+            let upstream = crate::dns_forward::parse_upstream(&self.dns.upstream)
+                .map_err(|e| format!("invalid dns.upstream: {e}"))?;
+            let loops = self
+                .server
+                .dns_listen
+                .parse::<SocketAddr>()
+                .is_ok_and(|listen| crate::dns_forward::is_forwarding_loop(listen, upstream));
+            if loops {
+                return Err(format!(
+                    "dns.upstream {:?} points back at server.dns_listen",
+                    self.dns.upstream
+                ));
+            }
         }
         if self.dns.max_label_entropy <= 0.0 || !self.dns.max_label_entropy.is_finite() {
             self.dns.max_label_entropy = 3.6;

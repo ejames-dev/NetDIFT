@@ -50,6 +50,10 @@ enum Commands {
         /// Override UDP DNS guard listen address (pass "" to disable)
         #[arg(long)]
         dns_listen: Option<String>,
+        /// Forward allowed DNS queries to this resolver (ip:port, or an IP for port 53). Without
+        /// it, the guard answers every allowed A query with 127.0.0.1
+        #[arg(long)]
+        dns_upstream: Option<String>,
         /// Override loopback Admin Web Console listen address (pass "" to disable)
         #[arg(long)]
         admin_listen: Option<String>,
@@ -152,6 +156,7 @@ fn main() {
             policy,
             proxy_listen,
             dns_listen,
+            dns_upstream,
             admin_listen,
             ecs_out,
             otlp_endpoint,
@@ -163,6 +168,7 @@ fn main() {
             policy,
             proxy_listen,
             dns_listen,
+            dns_upstream,
             admin_listen,
             ecs_out,
             otlp_endpoint,
@@ -269,6 +275,7 @@ fn cmd_serve(
     policy_path: Option<PathBuf>,
     proxy_listen: Option<String>,
     dns_listen: Option<String>,
+    dns_upstream: Option<String>,
     admin_listen: Option<String>,
     ecs_out: Option<PathBuf>,
     otlp_endpoint: Option<String>,
@@ -286,6 +293,9 @@ fn cmd_serve(
     }
     if let Some(d) = dns_listen {
         cfg.server.dns_listen = d;
+    }
+    if let Some(u) = dns_upstream {
+        cfg.dns.upstream = u;
     }
     if let Some(a) = admin_listen {
         cfg.server.admin_listen = a;
@@ -408,6 +418,16 @@ fn cmd_serve(
             (addr, h, "high-water lattice mode")
         };
         println!("NetDIFT UDP DNS entropy guard listening on udp://{addr} ({mode})");
+        if policy.dns.upstream.is_empty() {
+            println!(
+                "NetDIFT DNS forwarding is off; allowed A queries are answered with 127.0.0.1"
+            );
+        } else {
+            println!(
+                "NetDIFT forwarding allowed DNS queries to {}",
+                policy.dns.upstream
+            );
+        }
         handles.push(h);
     }
 

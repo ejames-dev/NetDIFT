@@ -41,6 +41,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "dns_reply"
+path = "fuzz_targets/dns_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "policy_yaml"
 path = "fuzz_targets/policy_yaml.rs"
 test = false

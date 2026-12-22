@@ -148,6 +148,23 @@ NetDIFT includes a wire-level RFC 1035 UDP DNS inspector evaluating outbound que
 - Judges each query against the taint floor of the client that sent it. Clients the HTTP proxy has never seen fall back to the gateway-wide high-water mark (`serve --no-client-binding` uses the high-water mark for every query).
 - In the **Lethal Trifecta** (`Untrusted ∧ Confidential`), deterministically replies with `RCODE=5 (REFUSED)` for non-allowlisted or high-entropy queries while recording an ECS SIEM alert.
 
+### Upstream forwarding (`src/dns_forward.rs`)
+
+With `dns.upstream` (or `serve --dns-upstream`) set, allowed queries are resolved by that server. Without it, the guard forwards nothing and answers every allowed `A` query with `127.0.0.1`.
+
+- **Outbound queries are rebuilt.** Only the lowercased name, type, and class are sent, with a random transaction ID and a new source port. Header bits, EDNS options, and trailing bytes from the client are discarded, so they cannot carry data.
+- **Only `A`, `AAAA`, `CNAME`, `NS`, `SOA`, `PTR`, `MX`, and `SRV` lookups are forwarded.** Others get `REFUSED` with rule `dns_type_not_forwarded`. `TXT` answers are attacker-controlled text that would reach the agent without raising its taint, and `HTTPS`/`SVCB` answers can carry addresses that skip the check below.
+- **Private answers are blocked for external names.** If a name with the `external` role resolves to a loopback, private, or metadata address, the client gets `REFUSED` and the event is recorded with rule `dns_private_ip_block`. This matches the HTTP proxy's SSRF rule. Internal names must therefore be classified under `origins` with another role.
+- **Replies are reduced to the answer section** (or the `SOA` of a negative answer). Records that were not requested cause `SERVFAIL`.
+- **Failures return `SERVFAIL`**, after 4 seconds if the upstream is silent. Up to 256 lookups run at once.
+
+Limits to plan for:
+
+- The guard only bounds what a query name can carry. A client holding confidential data but no untrusted input can still send names that stay under the entropy and length thresholds, and once forwarded those names reach the domain's owner. Point `dns.upstream` at a resolver that restricts external domains if that matters to you.
+- The guard speaks UDP only. Answers over 512 bytes (1232 for clients that use EDNS) are returned truncated, and there is no TCP listener to retry on.
+- There is one upstream, no cache, and no DNSSEC records.
+- The HTTP proxy resolves its own targets through the operating system, not through `dns.upstream`.
+
 ---
 
 ## 6. Complementary Defense Suite
