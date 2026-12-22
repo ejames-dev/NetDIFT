@@ -21,7 +21,10 @@ const SUBDOMAIN_CONCAT_MIN_LEN: usize = 20;
 
 /// Compute Shannon entropy in bits per byte for a string.
 pub fn shannon_entropy(s: &str) -> f64 {
-    let bytes = s.as_bytes();
+    byte_entropy(s.as_bytes())
+}
+
+fn byte_entropy(bytes: &[u8]) -> f64 {
     if bytes.is_empty() {
         return 0.0;
     }
@@ -71,7 +74,27 @@ pub fn parse_dns_query(packet: &[u8]) -> Result<DnsQueryInfo, String> {
     parse_dns_query_detailed(packet).map(|(info, _)| info)
 }
 
-fn parse_dns_query_detailed(packet: &[u8]) -> Result<(DnsQueryInfo, Vec<String>), String> {
+/// Render a label as text no longer than its wire form. `from_utf8_lossy` would grow each
+/// invalid byte to three, pushing a valid QNAME past the RFC 1035 limit.
+fn label_text(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.to_ascii_lowercase(),
+        Err(_) => raw
+            .iter()
+            .map(|&b| {
+                if b.is_ascii() {
+                    b.to_ascii_lowercase() as char
+                } else {
+                    '?'
+                }
+            })
+            .collect(),
+    }
+}
+
+/// Also returns the undecoded label bytes, because entropy must be measured on the wire
+/// bytes: decoding collapses distinct non-UTF-8 bytes into one replacement character.
+fn parse_dns_query_detailed(packet: &[u8]) -> Result<(DnsQueryInfo, Vec<Vec<u8>>), String> {
     if packet.len() < DNS_HEADER_LEN {
         return Err(format!(
             "DNS packet too short: {} bytes (minimum {DNS_HEADER_LEN})",
@@ -98,7 +121,7 @@ fn parse_dns_query_detailed(packet: &[u8]) -> Result<(DnsQueryInfo, Vec<String>)
     }
 
     let mut pos = DNS_HEADER_LEN;
-    let mut raw_labels: Vec<String> = Vec::new();
+    let mut raw_labels: Vec<Vec<u8>> = Vec::new();
     let mut lower_labels: Vec<String> = Vec::new();
     let mut max_label_len: usize = 0;
     let mut max_label_entropy: f64 = 0.0;
@@ -147,16 +170,15 @@ fn parse_dns_query_detailed(packet: &[u8]) -> Result<(DnsQueryInfo, Vec<String>)
         if raw_bytes.contains(&0) {
             return Err("NUL byte inside DNS label".to_string());
         }
-        let raw_label = String::from_utf8_lossy(raw_bytes).into_owned();
-        let ent = shannon_entropy(&raw_label);
+        let ent = byte_entropy(raw_bytes);
         if label_len > max_label_len {
             max_label_len = label_len;
         }
         if ent > max_label_entropy {
             max_label_entropy = ent;
         }
-        lower_labels.push(raw_label.to_ascii_lowercase());
-        raw_labels.push(raw_label);
+        lower_labels.push(label_text(raw_bytes));
+        raw_labels.push(raw_bytes.to_vec());
         pos = end;
     }
 
@@ -393,11 +415,11 @@ fn evaluate_dns_with_label(
 
     // Coupled per-label entropy check: a single label must satisfy BOTH len >= 16 and H >= threshold.
     let high_entropy_label = raw_labels.iter().any(|lbl| {
-        lbl.len() >= ENTROPY_LABEL_MIN_LEN && shannon_entropy(lbl) >= policy.dns.max_label_entropy
+        lbl.len() >= ENTROPY_LABEL_MIN_LEN && byte_entropy(lbl) >= policy.dns.max_label_entropy
     });
 
     // Concatenated subdomain entropy check catches multi-label split exfiltration (e.g., 15-char labels).
-    let subdomain_slice: &[String] = if let Some(suffix_len) = matched_allowlist_suffix_labels {
+    let subdomain_slice: &[Vec<u8>] = if let Some(suffix_len) = matched_allowlist_suffix_labels {
         let keep = raw_labels.len().saturating_sub(suffix_len);
         &raw_labels[..keep]
     } else if raw_labels.len() >= 3 {
@@ -408,9 +430,9 @@ fn evaluate_dns_with_label(
     let concat_subdomain = if subdomain_slice.len() >= 2 {
         subdomain_slice.concat()
     } else {
-        String::new()
+        Vec::new()
     };
-    let concat_entropy = shannon_entropy(&concat_subdomain);
+    let concat_entropy = byte_entropy(&concat_subdomain);
     let high_entropy_split_subdomain = concat_subdomain.len() >= SUBDOMAIN_CONCAT_MIN_LEN
         && concat_entropy >= policy.dns.max_label_entropy;
 
@@ -996,6 +1018,68 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         handle.join().expect("dns server joined cleanly");
+    }
+
+    fn query_with_raw_label(label: &[u8], suffix: &str) -> Vec<u8> {
+        let base = build_dns_query(0x6666, suffix, 1).unwrap();
+        let mut pkt = base[..DNS_HEADER_LEN].to_vec();
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label);
+        pkt.extend_from_slice(&base[DNS_HEADER_LEN..]);
+        pkt
+    }
+
+    #[test]
+    fn fuzz_crash_seeds_keep_qname_within_rfc_1035_limit() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/dns_query");
+        for name in ["non_utf8_qname_a", "non_utf8_qname_b"] {
+            let pkt = std::fs::read(dir.join(name)).expect("read seed");
+            let parsed = parse_dns_query(&pkt).expect("seed parses");
+            assert!(
+                parsed.qname.len() <= MAX_DNS_WIRE_NAME_LEN,
+                "{name}: {}",
+                parsed.qname.len()
+            );
+        }
+    }
+
+    #[test]
+    fn dns_guard_measures_entropy_of_raw_non_utf8_label_bytes() {
+        let eval = test_evaluator();
+        let now = Utc::now();
+        let vault = eval.policy().classify_host("vault.internal");
+        eval.record_ingress_response(
+            "sess-raw",
+            "agent-raw",
+            &vault,
+            "vault.internal",
+            "GET",
+            "/v1/secrets",
+            now,
+        );
+
+        let secret: Vec<u8> = (0x80..0xA0).collect();
+        for suffix in ["evil.example", "api.openai.com"] {
+            let pkt = query_with_raw_label(&secret, suffix);
+            let out = evaluate_dns_query(&eval, "sess-raw", "agent-raw", &pkt, now).unwrap();
+            assert!(!out.allowed, "{suffix}: {}", out.rule_id);
+            assert_eq!(out.rule_id, "dns_entropy_exfil");
+            assert_eq!(out.query.max_label_entropy, 5.0);
+        }
+
+        // Split across labels that are each too short for the per-label check.
+        let split = query_with_raw_label(&secret[..12], "evil.example");
+        let mut pkt = split[..DNS_HEADER_LEN].to_vec();
+        pkt.push(12);
+        pkt.extend_from_slice(&secret[12..24]);
+        pkt.extend_from_slice(&split[DNS_HEADER_LEN..]);
+        let out = evaluate_dns_query(&eval, "sess-raw", "agent-raw", &pkt, now).unwrap();
+        assert!(!out.allowed);
+        assert_eq!(out.rule_id, "dns_entropy_exfil");
+
+        // Valid UTF-8 labels keep their text.
+        let utf8 = query_with_raw_label("bücher".as_bytes(), "example.com");
+        assert_eq!(parse_dns_query(&utf8).unwrap().qname, "bücher.example.com");
     }
 
     #[test]
