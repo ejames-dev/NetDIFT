@@ -62,8 +62,8 @@ verify it:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf netdift-v0.1.0-x86_64-unknown-linux-musl.tar.gz
-./netdift-v0.1.0-x86_64-unknown-linux-musl/netdift demo
+tar -xzf netdift-v0.2.0-x86_64-unknown-linux-musl.tar.gz
+./netdift-v0.2.0-x86_64-unknown-linux-musl/netdift demo
 ```
 
 ### Build from source
