@@ -1,6 +1,7 @@
 //! NetDIFT — Deterministic network-layer Dynamic Information Flow Tracking (DIFT)
 //! and monotonic capability-attenuation gateway for AI agents.
 
+pub mod backend;
 pub mod bench;
 pub mod demo;
 pub mod dns;

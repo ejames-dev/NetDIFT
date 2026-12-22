@@ -1,0 +1,62 @@
+[package]
+name = "netdift-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+libfuzzer-sys = "0.4"
+netdift = { path = "..", features = ["fuzzing"] }
+
+# Keep the fuzz crate out of the main package's workspace.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_response"
+path = "fuzz_targets/http_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_query"
+path = "fuzz_targets/dns_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_yaml"
+path = "fuzz_targets/policy_yaml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_body"
+path = "fuzz_targets/mcp_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "security_headers"
+path = "fuzz_targets/security_headers.rs"
+test = false
+doc = false
+bench = false
