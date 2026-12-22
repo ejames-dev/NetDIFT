@@ -134,4 +134,7 @@ enforcement:
 
 telemetry:
   ecs_output_path: ""
+  # OTLP/HTTP JSON traces endpoint, e.g. "http://127.0.0.1:4318/v1/traces"; empty disables export.
+  # Export is unencrypted, so non-loopback collectors also need `serve --allow-remote-otlp`.
+  otlp_endpoint: ""
   max_events_in_memory: 2000

@@ -219,6 +219,9 @@ impl Default for EnforcementConfig {
 pub struct TelemetryConfig {
     #[serde(default)]
     pub ecs_output_path: String,
+    /// OTLP/HTTP traces endpoint (for example `http://127.0.0.1:4318/v1/traces`); empty disables export.
+    #[serde(default)]
+    pub otlp_endpoint: String,
     #[serde(default = "default_max_events")]
     pub max_events_in_memory: usize,
 }
@@ -227,6 +230,7 @@ impl Default for TelemetryConfig {
     fn default() -> Self {
         Self {
             ecs_output_path: String::new(),
+            otlp_endpoint: String::new(),
             max_events_in_memory: default_max_events(),
         }
     }
@@ -318,6 +322,10 @@ impl PolicyConfig {
         }
         if self.server.declassification_ttl_seconds > 86_400 {
             self.server.declassification_ttl_seconds = 86_400;
+        }
+        if !self.telemetry.otlp_endpoint.is_empty() {
+            crate::otlp::parse_endpoint(&self.telemetry.otlp_endpoint)
+                .map_err(|e| format!("invalid telemetry.otlp_endpoint: {e}"))?;
         }
         if self.telemetry.max_events_in_memory < 50 {
             self.telemetry.max_events_in_memory = 2000;

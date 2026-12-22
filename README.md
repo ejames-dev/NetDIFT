@@ -110,7 +110,7 @@ NETDIFT_SECRET="..." ./target/release/netdift verify-provenance "v1.<payload>.<m
 | Command | Purpose |
 | :--- | :--- |
 | `netdift demo` | Runs a self-contained 8-step red-team simulation over real local TCP & UDP sockets proving deterministic containment of HTTP exfil, CI/CD & MCP pivots, DNS tunneling, and cross-agent worm laundering, plus single-use human declassification and replay blocking. |
-| `netdift serve` | Starts the bounded HTTP/MCP/A2A wire proxy (`127.0.0.1:8090`), UDP DNS entropy guard (`127.0.0.1:5353`), and authenticated loopback Admin Web Console (`127.0.0.1:8091`) with optional live `--ecs-out` SIEM stream. Sessions are bound to a per-client taint floor by default (`--no-client-binding` to disable). |
+| `netdift serve` | Starts the bounded HTTP/MCP/A2A wire proxy (`127.0.0.1:8090`), UDP DNS entropy guard (`127.0.0.1:5353`), and authenticated loopback Admin Web Console (`127.0.0.1:8091`) with optional live `--ecs-out` SIEM stream and `--otlp-endpoint` OpenTelemetry span export (OTLP/HTTP JSON, plain `http://` only; point it at a local OpenTelemetry Collector, because remote collectors are refused without `--allow-remote-otlp`). Sessions are bound to a per-client taint floor by default (`--no-client-binding` to disable). |
 | `netdift bench` | Evaluates Clean-Agent False-Positive Rate, Attack Containment Recall, and Wire Overhead (µs) across 5 labeled security cohorts. |
 | `netdift declassify` | Mints a single-use, HMAC-signed, tightly scoped `X-NetDIFT-Declassify` checkpoint without resetting session taint. |
 | `netdift verify-provenance` | Verifies and decodes an `X-NetDIFT-Provenance` cross-agent taint header offline in constant time. |
@@ -180,7 +180,7 @@ CI runs every target for 2 minutes on each push and pull request, and for 30 min
 - [x] `cargo-fuzz` targets for the HTTP/1.1, RFC 1035 DNS, and `yamlmini` policy parsers, run in CI
 - [x] Pluggable `SessionStore` backend trait (in-memory remains the default)
 - [x] Measure DNS label entropy on raw wire bytes so non-UTF-8 labels cannot evade the tunneling check
-- [ ] OpenTelemetry (`OTLP`/HTTP) span export alongside Elastic Common Schema (`ECS v8.11.0`) JSONL
+- [x] OpenTelemetry (`OTLP`/HTTP) span export alongside Elastic Common Schema (`ECS v8.11.0`) JSONL
 
 ### v0.3.0: Real-world egress
 - [ ] Forward allowed DNS queries to an upstream resolver (today the guard answers every allowed `A` query with `127.0.0.1`)
