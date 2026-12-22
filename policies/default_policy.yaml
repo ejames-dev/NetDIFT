@@ -121,6 +121,9 @@ dns:
     - "api.openai.com"
     - "api.anthropic.com"
     - "generativelanguage.googleapis.com"
+  # Resolver for allowed queries, e.g. "10.0.0.2:53". When empty, nothing is forwarded and
+  # every allowed A query is answered with 127.0.0.1.
+  upstream: ""
 
 # Enforcement switches
 enforcement:

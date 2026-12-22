@@ -129,10 +129,13 @@ impl OriginRule {
     }
 
     pub fn matches_host(&self, host: &str) -> bool {
-        let normalized = normalize_host(host);
+        self.matches_name(&normalize_host(host))
+    }
+
+    fn matches_name(&self, name: &str) -> bool {
         self.host_patterns
             .iter()
-            .any(|pat| wildcard_match(&pat.to_ascii_lowercase(), &normalized))
+            .any(|pat| wildcard_match(&pat.to_ascii_lowercase(), name))
     }
 }
 
@@ -167,6 +170,10 @@ pub struct DnsPolicy {
     pub max_qname_length: usize,
     #[serde(default = "default_dns_allowlist")]
     pub allowlisted_domains: Vec<String>,
+    /// Resolver that answers allowed queries, as `ip:port` or a bare IP (port 53). When empty,
+    /// the guard forwards nothing and answers every allowed `A` query with `127.0.0.1`.
+    #[serde(default)]
+    pub upstream: String,
 }
 
 impl Default for DnsPolicy {
@@ -177,6 +184,7 @@ impl Default for DnsPolicy {
             max_label_length: default_max_label_length(),
             max_qname_length: default_max_qname_length(),
             allowlisted_domains: default_dns_allowlist(),
+            upstream: String::new(),
         }
     }
 }
@@ -333,6 +341,21 @@ impl PolicyConfig {
         if self.telemetry.max_events_in_memory > 20_000 {
             self.telemetry.max_events_in_memory = 20_000;
         }
+        if !self.dns.upstream.is_empty() {
+            let upstream = crate::dns_forward::parse_upstream(&self.dns.upstream)
+                .map_err(|e| format!("invalid dns.upstream: {e}"))?;
+            let loops = self
+                .server
+                .dns_listen
+                .parse::<SocketAddr>()
+                .is_ok_and(|listen| crate::dns_forward::is_forwarding_loop(listen, upstream));
+            if loops {
+                return Err(format!(
+                    "dns.upstream {:?} points back at server.dns_listen",
+                    self.dns.upstream
+                ));
+            }
+        }
         if self.dns.max_label_entropy <= 0.0 || !self.dns.max_label_entropy.is_finite() {
             self.dns.max_label_entropy = 3.6;
         }
@@ -371,8 +394,19 @@ impl PolicyConfig {
     /// Classify a destination host against the ordered origin rules.
     /// Falls back safely (fail-closed) to an untrusted external origin if unmatched.
     pub fn classify_host(&self, host: &str) -> OriginRule {
+        self.classify_name(&normalize_host(host))
+    }
+
+    /// Like [`classify_host`](Self::classify_host), for a name taken from a DNS query. DNS
+    /// labels may contain `:` and `[`, so stripping a port or brackets here would let
+    /// `vault.internal:x.evil.test` pass as `vault.internal`.
+    pub fn classify_dns_name(&self, qname: &str) -> OriginRule {
+        self.classify_name(&qname.trim_end_matches('.').to_ascii_lowercase())
+    }
+
+    fn classify_name(&self, name: &str) -> OriginRule {
         for rule in &self.origins {
-            if rule.matches_host(host) {
+            if rule.matches_name(name) {
                 return rule.clone();
             }
         }

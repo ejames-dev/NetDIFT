@@ -5,6 +5,7 @@ pub mod backend;
 pub mod bench;
 pub mod demo;
 pub mod dns;
+mod dns_forward;
 pub mod evaluator;
 pub mod lattice;
 pub mod otlp;

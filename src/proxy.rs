@@ -1301,7 +1301,7 @@ fn build_upstream_request(req: &ParsedRequest, outbound_provenance: Option<&str>
 
 /// Returns `true` if `ip` targets loopback, link-local/IMDS, private RFC1918/ULA,
 /// CGNAT, unspecified, broadcast, or multicast space disallowed for external origins.
-fn is_disallowed_external_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_disallowed_external_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();

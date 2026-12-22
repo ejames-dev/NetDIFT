@@ -21,6 +21,7 @@ jobs:
           - http_request
           - http_response
           - dns_query
+          - dns_reply
           - policy_yaml
           - mcp_body
           - security_headers

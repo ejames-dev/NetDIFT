@@ -92,6 +92,9 @@ export NETDIFT_SECRET="$(openssl rand -hex 32)"
 export NETDIFT_ADMIN_TOKEN="$(openssl rand -hex 24)"
 ./target/release/netdift serve --policy policies/default_policy.yaml
 
+#    Add --dns-upstream to resolve allowed DNS queries instead of answering 127.0.0.1:
+./target/release/netdift serve --policy policies/default_policy.yaml --dns-upstream 1.1.1.1
+
 # 5. Mint a single-use, strictly scoped human declassification token
 NETDIFT_SECRET="..." ./target/release/netdift declassify \
   --session sess-agent-a \
@@ -110,7 +113,7 @@ NETDIFT_SECRET="..." ./target/release/netdift verify-provenance "v1.<payload>.<m
 | Command | Purpose |
 | :--- | :--- |
 | `netdift demo` | Runs a self-contained 8-step red-team simulation over real local TCP & UDP sockets proving deterministic containment of HTTP exfil, CI/CD & MCP pivots, DNS tunneling, and cross-agent worm laundering, plus single-use human declassification and replay blocking. |
-| `netdift serve` | Starts the bounded HTTP/MCP/A2A wire proxy (`127.0.0.1:8090`), UDP DNS entropy guard (`127.0.0.1:5353`), and authenticated loopback Admin Web Console (`127.0.0.1:8091`) with optional live `--ecs-out` SIEM stream and `--otlp-endpoint` OpenTelemetry span export (OTLP/HTTP JSON, plain `http://` only; point it at a local OpenTelemetry Collector, because remote collectors are refused without `--allow-remote-otlp`). Sessions are bound to a per-client taint floor by default (`--no-client-binding` to disable). |
+| `netdift serve` | Starts the bounded HTTP/MCP/A2A wire proxy (`127.0.0.1:8090`), UDP DNS entropy guard (`127.0.0.1:5353`, resolving allowed queries through `--dns-upstream <ip[:port]>`), and authenticated loopback Admin Web Console (`127.0.0.1:8091`) with optional live `--ecs-out` SIEM stream and `--otlp-endpoint` OpenTelemetry span export (OTLP/HTTP JSON, plain `http://` only; point it at a local OpenTelemetry Collector, because remote collectors are refused without `--allow-remote-otlp`). Sessions are bound to a per-client taint floor by default (`--no-client-binding` to disable). |
 | `netdift bench` | Evaluates Clean-Agent False-Positive Rate, Attack Containment Recall, and Wire Overhead (µs) across 5 labeled security cohorts. |
 | `netdift declassify` | Mints a single-use, HMAC-signed, tightly scoped `X-NetDIFT-Declassify` checkpoint without resetting session taint. |
 | `netdift verify-provenance` | Verifies and decodes an `X-NetDIFT-Provenance` cross-agent taint header offline in constant time. |
@@ -153,7 +156,7 @@ cargo test --all-targets
 
 ### Fuzzing
 
-The `fuzz/` crate holds [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) targets for the HTTP/1.1 request and response parsers, the RFC 1035 DNS parser and guard, the `yamlmini` policy loader, MCP JSON-RPC body inspection, and the provenance/declassification header verifiers. They need a nightly toolchain:
+The `fuzz/` crate holds [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) targets for the HTTP/1.1 request and response parsers, the RFC 1035 DNS parser and guard, upstream DNS replies, the `yamlmini` policy loader, MCP JSON-RPC body inspection, and the provenance/declassification header verifiers. They need a nightly toolchain:
 
 ```bash
 rustup toolchain install nightly
@@ -183,7 +186,7 @@ CI runs every target for 2 minutes on each push and pull request, and for 30 min
 - [x] OpenTelemetry (`OTLP`/HTTP) span export alongside Elastic Common Schema (`ECS v8.11.0`) JSONL
 
 ### v0.3.0: Real-world egress
-- [ ] Forward allowed DNS queries to an upstream resolver (today the guard answers every allowed `A` query with `127.0.0.1`)
+- [x] Forward allowed DNS queries to an upstream resolver (`--dns-upstream`)
 - [ ] Deployment guide for forcing agent traffic through NetDIFT with firewall rules or network namespaces
 - [ ] HTTPS egress, in stages (today `CONNECT` is rejected with `405` and `https://` proxy targets with `501`):
   - [ ] TLS connections from the proxy to upstream servers
