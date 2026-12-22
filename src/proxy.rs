@@ -1,10 +1,11 @@
-//! Pure-stdlib bounded HTTP/1.1, MCP, and A2A enforcement proxy server.
+//! Bounded HTTP/1.1, MCP, and A2A enforcement proxy server.
 
 use crate::evaluator::{EvalRequest, Evaluator};
 use crate::lattice::{Confidentiality, Integrity, SecurityLabel};
 use crate::policy::{normalize_host, OriginRole};
 use crate::provenance::{AGENT_HEADER, DECLASSIFY_HEADER, PROVENANCE_HEADER, SESSION_HEADER};
 use crate::store::{client_key_for, ProtocolKind, Verdict, MAX_SESSION_ID_LEN};
+use crate::tls::{self, TlsStream};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
@@ -14,6 +15,8 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+const HTTP_PORT: u16 = 80;
+const HTTPS_PORT: u16 = 443;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CHUNKED_WIRE_BYTES: usize = 2 * MAX_BODY_BYTES;
@@ -35,7 +38,7 @@ pub struct ProxyOptions {
     pub bind_client_taint: bool,
 }
 
-/// Spawn the bounded stdlib HTTP/MCP/A2A enforcement proxy on `bind_addr`.
+/// Spawn the bounded HTTP/MCP/A2A enforcement proxy on `bind_addr`.
 /// Uses a non-blocking accept loop checking `stop` every ~25ms for crisp shutdown.
 pub fn spawn_proxy_server(
     bind_addr: &str,
@@ -43,6 +46,7 @@ pub fn spawn_proxy_server(
     opts: ProxyOptions,
     stop: Arc<AtomicBool>,
 ) -> Result<(SocketAddr, JoinHandle<()>), String> {
+    let tls_config = tls::client_config(&evaluator.policy().server.upstream_ca_file)?;
     let listener =
         TcpListener::bind(bind_addr).map_err(|e| format!("bind proxy TCP {bind_addr}: {e}"))?;
     let local_addr = listener
@@ -83,11 +87,12 @@ pub fn spawn_proxy_server(
 
                         let eval = Arc::clone(&evaluator);
                         let options = Arc::clone(&opts);
+                        let tls_config = Arc::clone(&tls_config);
                         let _ = thread::Builder::new()
                             .name("netdift-proxy-conn".to_string())
                             .spawn(move || {
                                 let _permit = permit;
-                                handle_client(stream, peer, &eval, &options);
+                                handle_client(stream, peer, &eval, &options, &tls_config);
                             });
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
@@ -139,6 +144,7 @@ impl Drop for ConnectionPermit {
 
 struct ParsedRequest {
     method: String,
+    https: bool,
     target_host: String,
     target_port: u16,
     host_header: String,
@@ -170,13 +176,14 @@ fn handle_client(
     peer: SocketAddr,
     evaluator: &Evaluator,
     opts: &ProxyOptions,
+    tls_config: &Arc<rustls::ClientConfig>,
 ) {
     let timeout = Duration::from_millis(evaluator.policy().server.io_timeout_ms.max(100));
     let _ = client.set_read_timeout(Some(timeout));
     let _ = client.set_write_timeout(Some(timeout));
     let read_deadline = Instant::now() + timeout;
 
-    let req = match read_and_parse_request(&mut client, read_deadline) {
+    let mut req = match read_and_parse_request(&mut client, read_deadline) {
         Ok(r) => r,
         Err(ParseError::Closed) => return,
         Err(ParseError::BadRequest(msg)) => {
@@ -344,6 +351,14 @@ fn handle_client(
         return;
     }
 
+    if decision.origin.upstream_tls && !req.https {
+        req.https = true;
+        if req.target_port == HTTP_PORT {
+            req.target_port = HTTPS_PORT;
+        }
+        req.host_header = format_host_header(&req.target_host, req.target_port, HTTPS_PORT);
+    }
+
     // Allowed or Declassified: resolve upstream destination and enforce C2 SSRF IP guards.
     let (upstream_target, is_overridden) =
         resolve_upstream_addr(&req.target_host, req.target_port, opts);
@@ -351,7 +366,7 @@ fn handle_client(
     let upstream_bytes =
         build_upstream_request(&req, decision.outbound_provenance_header.as_deref());
 
-    let mut upstream = match connect_upstream(&upstream_target, timeout, block_private_ips) {
+    let socket = match connect_upstream(&upstream_target, timeout, block_private_ips) {
         Ok(s) => s,
         Err(ConnectError::SsrfBlocked(msg)) => {
             write_blocked_response(
@@ -375,6 +390,20 @@ fn handle_client(
             );
             return;
         }
+    };
+
+    let mut upstream = if req.https {
+        let deadline = Instant::now() + timeout;
+        match tls::connect(tls_config, &req.target_host, socket, deadline) {
+            Ok(stream) => UpstreamStream::Tls(Box::new(stream)),
+            Err(msg) => {
+                let _ =
+                    write_json_error(&mut client, 502, "Bad Gateway", "upstream_tls_error", &msg);
+                return;
+            }
+        }
+    } else {
+        UpstreamStream::Plain(socket)
     };
 
     if let Err(err) = upstream
@@ -587,6 +616,48 @@ impl DeadlineStream for TcpStream {
         }
         let _ = self.set_read_timeout(Some(remaining));
         Ok(())
+    }
+}
+
+enum UpstreamStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream>),
+}
+
+impl Read for UpstreamStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for UpstreamStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+impl DeadlineStream for UpstreamStream {
+    fn apply_deadline(&mut self, deadline: Instant) -> Result<(), String> {
+        match self {
+            Self::Plain(s) => s.apply_deadline(deadline),
+            Self::Tls(s) => {
+                s.sock.deadline = deadline;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -813,8 +884,13 @@ fn read_and_parse_request<S: DeadlineStream>(
     }
 
     // Resolve target host, port, path, and query string from absolute-form or origin-form.
-    let (target_host, target_port, host_header, forward_path_and_query) =
-        parse_target(target_raw, host_headers.first().map(String::as_str))?;
+    let ParsedTarget {
+        https,
+        host: target_host,
+        port: target_port,
+        host_header,
+        path_and_query: forward_path_and_query,
+    } = parse_target(target_raw, host_headers.first().map(String::as_str))?;
 
     let (target_path, query_string) = match forward_path_and_query.split_once('?') {
         Some((p, q)) => (
@@ -846,6 +922,7 @@ fn read_and_parse_request<S: DeadlineStream>(
 
     Ok(ParsedRequest {
         method,
+        https,
         target_host,
         target_port,
         host_header,
@@ -858,19 +935,27 @@ fn read_and_parse_request<S: DeadlineStream>(
     })
 }
 
+struct ParsedTarget {
+    https: bool,
+    host: String,
+    port: u16,
+    host_header: String,
+    path_and_query: String,
+}
+
 fn parse_target(
     target_raw: &str,
     host_header_opt: Option<&str>,
-) -> Result<(String, u16, String, String), ParseError> {
+) -> Result<ParsedTarget, ParseError> {
     let lower = target_raw.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        return Err(ParseError::NotImplemented(
-            "https:// absolute proxy scheme is unsupported; use HTTP or local TLS termination"
-                .to_string(),
-        ));
-    }
-    if lower.starts_with("http://") {
-        let rest = &target_raw[7..];
+    let absolute = if lower.starts_with("https://") {
+        Some((true, &target_raw[8..], HTTPS_PORT))
+    } else if lower.starts_with("http://") {
+        Some((false, &target_raw[7..], HTTP_PORT))
+    } else {
+        None
+    };
+    if let Some((https, rest, default_port)) = absolute {
         let split_idx = rest.find(['/', '?']).unwrap_or(rest.len());
         let authority = &rest[..split_idx];
         let tail = &rest[split_idx..];
@@ -882,27 +967,39 @@ fn parse_target(
             tail.to_string()
         };
 
-        let (host, port) = parse_authority(authority, 80)?;
+        let (host, port) = parse_authority(authority, default_port)?;
         // Enforce consistency between absolute-URI authority and Host header when present.
         if let Some(host_hdr) = host_header_opt {
-            let (hdr_host, hdr_port) = parse_authority(host_hdr, 80)?;
+            let (hdr_host, hdr_port) = parse_authority(host_hdr, default_port)?;
             if hdr_host != host || hdr_port != port {
                 return Err(ParseError::BadRequest(format!(
                     "Host header ({hdr_host}:{hdr_port}) does not match absolute-URI authority ({host}:{port})"
                 )));
             }
         }
-        let host_header = format_host_header(&host, port, 80);
-        Ok((host, port, host_header, path_and_query))
+        let host_header = format_host_header(&host, port, default_port);
+        Ok(ParsedTarget {
+            https,
+            host,
+            port,
+            host_header,
+            path_and_query,
+        })
     } else if target_raw.starts_with('/') {
         let host_hdr = host_header_opt
             .filter(|h| !h.trim().is_empty())
             .ok_or_else(|| {
                 ParseError::BadRequest("missing Host header for origin-form request".to_string())
             })?;
-        let (host, port) = parse_authority(host_hdr, 80)?;
-        let host_header = format_host_header(&host, port, 80);
-        Ok((host, port, host_header, target_raw.to_string()))
+        let (host, port) = parse_authority(host_hdr, HTTP_PORT)?;
+        let host_header = format_host_header(&host, port, HTTP_PORT);
+        Ok(ParsedTarget {
+            https: false,
+            host,
+            port,
+            host_header,
+            path_and_query: target_raw.to_string(),
+        })
     } else {
         Err(ParseError::BadRequest(format!(
             "unsupported HTTP request target {target_raw:?}"
@@ -2219,12 +2316,14 @@ mod tests {
         );
         assert!(r_host_mismatch.starts_with("HTTP/1.1 400 Bad Request"));
 
-        // https:// proxy scheme rejected with 501
+        // https:// never falls back to plaintext when the upstream does not speak TLS
         let r_https = send_raw_http(
             proxy_addr,
             "GET https://mcp.internal/mcp HTTP/1.1\r\nHost: mcp.internal\r\n\r\n",
         );
-        assert!(r_https.starts_with("HTTP/1.1 501 Not Implemented"));
+        assert!(r_https.starts_with("HTTP/1.1 502 Bad Gateway"), "{r_https}");
+        assert!(r_https.contains("upstream_tls_error"));
+        mcp_cap.lock().unwrap().clear();
 
         // Valid chunked MCP read_file request succeeds and is forwarded with exact Content-Length
         let chunk_payload =
@@ -2507,5 +2606,253 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         h_proxy.join().unwrap();
         h_bad.join().unwrap();
+    }
+
+    enum TlsReply {
+        Complete,
+        /// Closes the TCP connection without a TLS close_notify, as an attacker cutting a
+        /// response short would.
+        CutShort,
+    }
+
+    /// Serve HTTPS with a certificate for `name`, returning the server address, the
+    /// certificate as PEM, and the decrypted requests.
+    fn spawn_tls_server(
+        name: &str,
+        not_after: Option<(i32, u8, u8)>,
+        reply: TlsReply,
+    ) -> (SocketAddr, String, Arc<Mutex<Vec<String>>>) {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, format!("{name} {not_after:?}"));
+        if let Some((y, m, d)) = not_after {
+            params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            params.not_after = rcgen::date_time_ymd(y, m, d);
+        }
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let pem = cert.pem();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let config = Arc::new(config);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let conn = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, socket.unwrap());
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while find_double_crlf(&buf).is_none() {
+                    match stream.read(&mut tmp) {
+                        Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
+                        _ => break,
+                    }
+                }
+                if buf.is_empty() {
+                    continue;
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nover-tls");
+                if matches!(reply, TlsReply::Complete) {
+                    stream.conn.send_close_notify();
+                }
+                let _ = stream.flush();
+            }
+        });
+        (addr, pem, seen)
+    }
+
+    /// Proxy that trusts `ca_pem` and maps every name in `hosts` to `upstream`.
+    fn spawn_tls_proxy(
+        test: &str,
+        ca_pem: &str,
+        hosts: &[&str],
+        upstream: SocketAddr,
+    ) -> (SocketAddr, Arc<Evaluator>) {
+        let ca_file =
+            std::env::temp_dir().join(format!("netdift-{test}-{}.pem", std::process::id()));
+        std::fs::write(&ca_file, ca_pem).unwrap();
+        let mut policy = PolicyConfig::default();
+        policy.server.upstream_ca_file = ca_file.to_string_lossy().into_owned();
+        policy.server.io_timeout_ms = 1500;
+        let codec = Arc::new(ProvenanceCodec::new(b"netdift-upstream-tls-test-secret", 8).unwrap());
+        let store = SessionStore::new(120, 500);
+        let eval = Arc::new(Evaluator::new(Arc::new(policy), codec, store));
+        let opts = ProxyOptions {
+            host_overrides: hosts
+                .iter()
+                .map(|h| (h.to_string(), upstream.to_string()))
+                .collect(),
+            ..ProxyOptions::default()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, _) = spawn_proxy_server("127.0.0.1:0", Arc::clone(&eval), opts, stop).unwrap();
+        std::fs::remove_file(&ca_file).unwrap();
+        (addr, eval)
+    }
+
+    #[test]
+    fn https_requests_and_upstream_tls_origins_use_verified_tls() {
+        let (up, pem, seen) = spawn_tls_server("api.openai.com", None, TlsReply::Complete);
+        let (proxy, _) = spawn_tls_proxy("ok", &pem, &["api.openai.com"], up);
+
+        for (target, host, expect_host) in [
+            (
+                "https://api.openai.com/v1",
+                "api.openai.com",
+                "api.openai.com",
+            ),
+            (
+                "https://api.openai.com:443/v1",
+                "api.openai.com",
+                "api.openai.com",
+            ),
+            (
+                "http://api.openai.com/v1",
+                "api.openai.com",
+                "api.openai.com",
+            ),
+            ("/v1", "api.openai.com", "api.openai.com"),
+            (
+                "http://api.openai.com:8443/v1",
+                "api.openai.com:8443",
+                "api.openai.com:8443",
+            ),
+        ] {
+            seen.lock().unwrap().clear();
+            let resp = send_raw_http(
+                proxy,
+                &format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nX-NetDIFT-Session: s\r\n\r\n"),
+            );
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{target}: {resp}");
+            assert!(resp.ends_with("over-tls"));
+            let request = seen.lock().unwrap()[0].clone();
+            assert!(request.starts_with("GET /v1 HTTP/1.1\r\n"), "{request}");
+            assert!(
+                request.contains(&format!("\r\nHost: {expect_host}\r\n")),
+                "{target}: {request}"
+            );
+            assert!(!request.to_ascii_lowercase().contains("x-netdift-session"));
+        }
+    }
+
+    #[test]
+    fn untrusted_mismatched_and_expired_certificates_are_refused() {
+        let (good, good_pem, _) = spawn_tls_server("api.openai.com", None, TlsReply::Complete);
+        let (expired, expired_pem, _) =
+            spawn_tls_server("api.openai.com", Some((2001, 1, 1)), TlsReply::Complete);
+        for (test, upstream, ca, host, expected) in [
+            (
+                "unknown",
+                good,
+                &expired_pem,
+                "api.openai.com",
+                "UnknownIssuer",
+            ),
+            (
+                "name",
+                good,
+                &good_pem,
+                "api.anthropic.com",
+                "not valid for name",
+            ),
+            (
+                "expired",
+                expired,
+                &expired_pem,
+                "api.openai.com",
+                "expired",
+            ),
+        ] {
+            let (proxy, eval) = spawn_tls_proxy(test, ca, &[host], upstream);
+            let resp = send_raw_http(
+                proxy,
+                &format!("GET https://{host}/ HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+            );
+            assert!(
+                resp.starts_with("HTTP/1.1 502 Bad Gateway"),
+                "{test}: {resp}"
+            );
+            assert!(resp.contains("upstream_tls_error"), "{test}: {resp}");
+            assert!(resp.contains(expected), "{test}: {resp}");
+            assert!(eval.policy().server.upstream_ca_file.contains(test));
+        }
+    }
+
+    #[test]
+    fn https_requests_are_subject_to_policy_and_taint() {
+        let (up, pem, seen) = spawn_tls_server("vault.internal", None, TlsReply::Complete);
+        let (proxy, _) = spawn_tls_proxy("policy", &pem, &["vault.internal"], up);
+        let get = |url: &str, host: &str| {
+            send_raw_http(
+                proxy,
+                &format!("GET {url} HTTP/1.1\r\nHost: {host}\r\nX-NetDIFT-Session: s\r\n\r\n"),
+            )
+        };
+        assert!(get("https://vault.internal/", "vault.internal").contains("over-tls"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let blocked = send_raw_http(
+            proxy,
+            "POST https://evil.example/ HTTP/1.1\r\nHost: evil.example\r\nX-NetDIFT-Session: s\r\nContent-Length: 1\r\n\r\nx",
+        );
+        assert!(blocked.starts_with("HTTP/1.1 403 Forbidden"), "{blocked}");
+        assert!(blocked.contains("confidential_external_write"), "{blocked}");
+
+        let ssrf = send_raw_http(
+            proxy,
+            "GET https://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NetDIFT-Session: fresh\r\n\r\n",
+        );
+        assert!(ssrf.contains("ssrf_private_ip_block"), "{ssrf}");
+    }
+
+    #[test]
+    fn truncated_and_stalled_tls_responses_fail() {
+        let (up, pem, _) = spawn_tls_server("api.openai.com", None, TlsReply::CutShort);
+        let (proxy, _) = spawn_tls_proxy("cut", &pem, &["api.openai.com"], up);
+        let req = "GET https://api.openai.com/ HTTP/1.1\r\nHost: api.openai.com\r\n\r\n";
+        let resp = send_raw_http(proxy, req);
+        assert!(resp.starts_with("HTTP/1.1 502 Bad Gateway"), "{resp}");
+        assert!(!resp.contains("over-tls"));
+
+        // Accepts the connection, then trickles bytes that never complete a TLS record.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+            while socket.write_all(&[0]).is_ok() {
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let (proxy, _) = spawn_tls_proxy("stall", &pem, &["api.openai.com"], stalled);
+        let started = Instant::now();
+        let resp = send_raw_http(proxy, req);
+        assert!(resp.contains("upstream_tls_error"), "{resp}");
+        assert!(started.elapsed() < Duration::from_millis(2900));
+    }
+
+    #[test]
+    fn unusable_ca_files_stop_the_proxy_from_starting() {
+        let path = std::env::temp_dir().join(format!("netdift-badca-{}", std::process::id()));
+        std::fs::write(&path, "no certificates here").unwrap();
+        let empty = tls::client_config(&path.to_string_lossy()).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(empty.contains("contains no certificates"), "{empty}");
+        assert!(tls::client_config(&path.to_string_lossy()).is_err());
     }
 }

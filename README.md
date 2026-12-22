@@ -192,8 +192,8 @@ CI runs every target for 2 minutes on each push and pull request, and for 30 min
 ### v0.3.0: Real-world egress
 - [x] Forward allowed DNS queries to an upstream resolver (`--dns-upstream`)
 - [x] [Deployment guide](docs/DEPLOYMENT.md) for forcing agent traffic through NetDIFT with firewall rules or network namespaces
-- [ ] HTTPS egress, in stages (today `CONNECT` is rejected with `405` and `https://` proxy targets with `501`):
-  - [ ] TLS connections from the proxy to upstream servers
+- [ ] HTTPS egress, in stages (`CONNECT`, which most clients use for `https://` URLs, is still rejected with `405`):
+  - [x] TLS connections from the proxy to upstream servers (`upstream_tls`)
   - [ ] `CONNECT` with host-level policy only, audited as uninspected
   - [ ] Optional TLS inspection with an explicitly configured enterprise CA
 
