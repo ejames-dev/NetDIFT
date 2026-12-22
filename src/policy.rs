@@ -129,10 +129,13 @@ impl OriginRule {
     }
 
     pub fn matches_host(&self, host: &str) -> bool {
-        let normalized = normalize_host(host);
+        self.matches_name(&normalize_host(host))
+    }
+
+    fn matches_name(&self, name: &str) -> bool {
         self.host_patterns
             .iter()
-            .any(|pat| wildcard_match(&pat.to_ascii_lowercase(), &normalized))
+            .any(|pat| wildcard_match(&pat.to_ascii_lowercase(), name))
     }
 }
 
@@ -391,8 +394,19 @@ impl PolicyConfig {
     /// Classify a destination host against the ordered origin rules.
     /// Falls back safely (fail-closed) to an untrusted external origin if unmatched.
     pub fn classify_host(&self, host: &str) -> OriginRule {
+        self.classify_name(&normalize_host(host))
+    }
+
+    /// Like [`classify_host`](Self::classify_host), for a name taken from a DNS query. DNS
+    /// labels may contain `:` and `[`, so stripping a port or brackets here would let
+    /// `vault.internal:x.evil.test` pass as `vault.internal`.
+    pub fn classify_dns_name(&self, qname: &str) -> OriginRule {
+        self.classify_name(&qname.trim_end_matches('.').to_ascii_lowercase())
+    }
+
+    fn classify_name(&self, name: &str) -> OriginRule {
         for rule in &self.origins {
-            if rule.matches_host(host) {
+            if rule.matches_name(name) {
                 return rule.clone();
             }
         }

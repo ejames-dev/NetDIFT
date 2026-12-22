@@ -415,7 +415,7 @@ fn evaluate_dns_with_label(
 ) -> Result<(DnsEvalOutcome, AuditContext), String> {
     let (query, raw_labels) = parse_dns_query_detailed(packet)?;
     let policy = evaluator.policy();
-    let origin = policy.classify_host(&query.qname);
+    let origin = policy.classify_dns_name(&query.qname);
 
     let qname_lower = query.qname.trim_end_matches('.').to_ascii_lowercase();
     let mut exact_allowlisted = false;
@@ -977,6 +977,12 @@ mod tests {
         assert_eq!(resp[3] & 0x0F, REFUSED);
         assert_eq!(resp[6..8], [0, 0]);
         assert!(has_rule(&eval, "dns_private_ip_block"));
+
+        // Port and bracket syntax has no meaning in a DNS name, so these belong to evil.test.
+        for name in ["vault.internal:x.evil.test", "[vault.internal].evil.test"] {
+            let resp = ask(&client, &build_dns_query(3, name, 1).unwrap());
+            assert_eq!(resp[3] & 0x0F, REFUSED, "{name}");
+        }
 
         // Classified internal origins are expected to use private addresses.
         let resp = ask(&client, &build_dns_query(2, "vault.internal", 1).unwrap());
