@@ -1,19 +1,19 @@
 //! OpenTelemetry (OTLP/HTTP JSON) span export for NetDIFT audit events.
 //!
-//! Each [`AuditEvent`] becomes one span. Spans from the same session share a trace
-//! ID derived from the session ID, so a collector groups a session's activity into
-//! one trace. Export runs on a background thread with a bounded queue; the
+//! Each [`AuditEvent`] becomes one span. Spans from the same session and exporter
+//! share a trace ID, so a collector groups a session's activity into one trace.
+//! Export runs on a background thread with a bounded queue; the
 //! enforcement path never waits on the collector and drops events when the queue is
 //! full.
 
 use crate::report::{protocol_as_str, verdict_as_str};
-use crate::store::{AuditEvent, Verdict};
+use crate::store::{truncate_str, AuditEvent, Verdict};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,7 @@ const MAX_BATCH: usize = 512;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const QUEUE_LOSS_QUIET: Duration = Duration::from_secs(10);
 const DEFAULT_PATH: &str = "/v1/traces";
 
 const SPAN_KIND_CLIENT: u8 = 3;
@@ -37,6 +38,14 @@ pub struct Endpoint {
     pub host: String,
     pub port: u16,
     pub path: String,
+}
+
+impl Endpoint {
+    /// Whether the host is `localhost` or a loopback IP literal.
+    pub fn is_loopback(&self) -> bool {
+        self.host.eq_ignore_ascii_case("localhost")
+            || self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
 }
 
 /// Parse an OTLP/HTTP traces endpoint. Only plain `http://` is supported; send to a
@@ -109,10 +118,12 @@ fn unix_nanos(ev: &AuditEvent) -> i64 {
     ev.timestamp.timestamp_nanos_opt().unwrap_or(0)
 }
 
-/// Trace ID shared by every span of `session_id`.
-pub fn trace_id_for_session(session_id: &str) -> String {
+/// Trace ID shared by every span of `session_id` from one exporter. `salt` keeps
+/// gateways that reuse a session name such as `default-session` in separate traces.
+pub fn trace_id_for_session(session_id: &str, salt: &[u8; 16]) -> String {
     let digest = Sha256::new()
         .chain_update(b"netdift:otlp:trace:")
+        .chain_update(salt)
         .chain_update(session_id.as_bytes())
         .finalize();
     hex::encode(&digest[..16])
@@ -128,8 +139,8 @@ fn span_id(ev: &AuditEvent, salt: &[u8; 16]) -> String {
     hex::encode(&digest[..8])
 }
 
-/// Map one audit event to an OTLP/JSON span. `salt` keeps span IDs unique across
-/// process restarts, since event IDs restart at `nd-00001`.
+/// Map one audit event to an OTLP/JSON span. `salt` keeps trace and span IDs unique
+/// across exporters and restarts, since event IDs restart at `nd-00001`.
 pub fn event_to_span(ev: &AuditEvent, salt: &[u8; 16]) -> Value {
     let protocol = protocol_as_str(ev.protocol);
     let start = unix_nanos(ev);
@@ -187,7 +198,7 @@ pub fn event_to_span(ev: &AuditEvent, salt: &[u8; 16]) -> Value {
     };
 
     json!({
-        "traceId": trace_id_for_session(&ev.session_id),
+        "traceId": trace_id_for_session(&ev.session_id, salt),
         "spanId": span_id(ev, salt),
         "name": format!("netdift.{protocol} {}", ev.method),
         "kind": SPAN_KIND_CLIENT,
@@ -217,12 +228,23 @@ pub fn export_request(events: &[AuditEvent], salt: &[u8; 16]) -> Value {
     })
 }
 
-fn post_json(endpoint: &Endpoint, body: &[u8]) -> Result<(), String> {
-    let addrs: Vec<_> = (endpoint.host.as_str(), endpoint.port)
+/// What a collector that answered with a 2xx status did with a batch.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Accepted {
+    rejected_spans: u64,
+    message: String,
+}
+
+fn post_json(endpoint: &Endpoint, allow_remote: bool, body: &[u8]) -> Result<Accepted, String> {
+    let mut addrs: Vec<_> = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
         .map_err(|e| format!("resolve {}: {e}", endpoint.host))?
         .collect();
-    let mut last_err = format!("no addresses for {}", endpoint.host);
+    if !allow_remote {
+        // `localhost` is resolved by the system, which may be configured to point elsewhere.
+        addrs.retain(|a| a.ip().is_loopback());
+    }
+    let mut last_err = format!("no usable addresses for {}", endpoint.host);
     let mut stream = None;
     for addr in addrs {
         match TcpStream::connect_timeout(&addr, IO_TIMEOUT) {
@@ -234,7 +256,6 @@ fn post_json(endpoint: &Endpoint, body: &[u8]) -> Result<(), String> {
         }
     }
     let mut stream = stream.ok_or(last_err)?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let host_header = if endpoint.host.contains(':') {
         format!("[{}]:{}", endpoint.host, endpoint.port)
@@ -252,28 +273,136 @@ fn post_json(endpoint: &Endpoint, body: &[u8]) -> Result<(), String> {
         .and_then(|_| stream.flush())
         .map_err(|e| format!("send: {e}"))?;
 
+    let deadline = Instant::now() + IO_TIMEOUT;
     let mut resp = Vec::new();
-    let mut buf = [0u8; 1024];
-    while !resp.windows(2).any(|w| w == b"\r\n") {
+    let mut buf = [0u8; 4096];
+    let mut read_err = None;
+    while resp.len() < MAX_RESPONSE_BYTES && response_body(&resp).is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            read_err = Some("timed out".to_string());
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => resp.extend_from_slice(&buf[..n]),
-            Err(e) => return Err(format!("read response: {e}")),
-        }
-        if resp.len() > MAX_RESPONSE_BYTES {
-            break;
+            Err(e) => {
+                read_err = Some(e.to_string());
+                break;
+            }
         }
     }
-    let status_line = String::from_utf8_lossy(&resp);
-    let code = status_line
-        .split_whitespace()
-        .nth(1)
+
+    let code = resp
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .and_then(|end| std::str::from_utf8(&resp[..end]).ok())
+        .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| "malformed collector response".to_string())?;
-    if (200..300).contains(&code) {
-        Ok(())
-    } else {
-        Err(format!("collector returned HTTP {code}"))
+        .ok_or_else(|| match read_err {
+            Some(e) => format!("read response: {e}"),
+            None => "malformed collector response".to_string(),
+        })?;
+    if !(200..300).contains(&code) {
+        return Err(format!("collector returned HTTP {code}"));
+    }
+    // The 2xx status already means the batch was received, so an incomplete or
+    // non-JSON body is not treated as a failure.
+    let body = response_body(&resp).unwrap_or_else(|| {
+        resp.windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| resp[i + 4..].to_vec())
+            .unwrap_or_default()
+    });
+    Ok(parse_partial_success(&body))
+}
+
+/// Return the response body once `Content-Length` or chunked framing shows it is
+/// complete. Returns `None` while more data is needed or the body ends at EOF.
+fn response_body(resp: &[u8]) -> Option<Vec<u8>> {
+    let head_end = resp.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&resp[..head_end]).ok()?;
+    let body = &resp[head_end + 4..];
+    let header = |name: &str| {
+        head.lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    };
+    if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        return decode_chunked(body);
+    }
+    let len = header("content-length")?.parse::<usize>().ok()?;
+    body.get(..len).map(<[u8]>::to_vec)
+}
+
+fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = data.windows(2).position(|w| w == b"\r\n")?;
+        let line = std::str::from_utf8(&data[..line_end]).ok()?;
+        let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
+        if size == 0 {
+            return Some(out);
+        }
+        data = &data[line_end + 2..];
+        out.extend_from_slice(data.get(..size)?);
+        data = data.get(size.checked_add(2)?..)?;
+    }
+}
+
+fn parse_partial_success(body: &[u8]) -> Accepted {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return Accepted::default();
+    };
+    let partial = &v["partialSuccess"];
+    let rejected = &partial["rejectedSpans"];
+    Accepted {
+        // OTLP/JSON encodes 64-bit integers as strings, but receivers must accept numbers too.
+        rejected_spans: rejected
+            .as_u64()
+            .or_else(|| rejected.as_str().and_then(|s| s.parse().ok()))
+            .unwrap_or(0),
+        message: truncate_str(partial["errorMessage"].as_str().unwrap_or(""), 256),
+    }
+}
+
+/// Turns the running count of queue-overflow drops into log lines when loss starts
+/// and stops, so sustained overload cannot flood stderr.
+#[derive(Default)]
+struct QueueLossReporter {
+    seen: u64,
+    reported: u64,
+    last_drop: Option<Instant>,
+}
+
+impl QueueLossReporter {
+    fn observe(&mut self, total: u64, now: Instant) -> Option<String> {
+        if total > self.seen {
+            self.seen = total;
+            let started = self.last_drop.is_none();
+            self.last_drop = Some(now);
+            return started.then(|| {
+                "warning: NetDIFT OTLP queue is full; audit events are missing from the export"
+                    .to_string()
+            });
+        }
+        if now.saturating_duration_since(self.last_drop?) < QUEUE_LOSS_QUIET {
+            return None;
+        }
+        self.finish()
+    }
+
+    /// Summarize the current loss episode, if there is one.
+    fn finish(&mut self) -> Option<String> {
+        self.last_drop.take()?;
+        let lost = self.seen - self.reported;
+        self.reported = self.seen;
+        Some(format!(
+            "NetDIFT OTLP queue overflow ended; {lost} events were not exported"
+        ))
     }
 }
 
@@ -281,48 +410,75 @@ fn post_json(endpoint: &Endpoint, body: &[u8]) -> Result<(), String> {
 pub struct OtlpExporter {
     tx: Mutex<Option<SyncSender<AuditEvent>>>,
     dropped: Arc<AtomicU64>,
+    queue_dropped: Arc<AtomicU64>,
     exported: Arc<AtomicU64>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl OtlpExporter {
-    /// Start an exporter that batches spans to `endpoint`.
-    pub fn spawn(endpoint: &str) -> Result<Self, String> {
+    /// Start an exporter that batches spans to `endpoint`. Spans travel unencrypted and
+    /// can contain secrets from blocked requests, so non-loopback collectors are refused
+    /// unless `allow_remote` is set.
+    pub fn spawn(endpoint: &str, allow_remote: bool) -> Result<Self, String> {
         let endpoint = parse_endpoint(endpoint)?;
+        if !allow_remote && !endpoint.is_loopback() {
+            return Err(format!(
+                "refusing to send unencrypted audit events to non-loopback OTLP collector {:?}",
+                endpoint.host
+            ));
+        }
         let (tx, rx) = mpsc::sync_channel::<AuditEvent>(QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
+        let queue_dropped = Arc::new(AtomicU64::new(0));
         let exported = Arc::new(AtomicU64::new(0));
         let mut salt = [0u8; 16];
         OsRng.fill_bytes(&mut salt);
 
         let (dropped_w, exported_w) = (Arc::clone(&dropped), Arc::clone(&exported));
+        let queue_dropped_w = Arc::clone(&queue_dropped);
         let handle = thread::Builder::new()
             .name("netdift-otlp".to_string())
             .spawn(move || {
                 let mut batch: Vec<AuditEvent> = Vec::with_capacity(MAX_BATCH);
                 let mut deadline = Instant::now() + FLUSH_INTERVAL;
                 let mut healthy = true;
+                let mut queue_loss = QueueLossReporter::default();
                 let mut flush = |batch: &mut Vec<AuditEvent>| {
+                    let lost = queue_dropped_w.load(Ordering::Relaxed);
+                    if let Some(line) = queue_loss.observe(lost, Instant::now()) {
+                        eprintln!("{line}");
+                    }
                     if batch.is_empty() {
                         return;
                     }
                     let body = export_request(batch, &salt).to_string();
-                    match post_json(&endpoint, body.as_bytes()) {
-                        Ok(()) => {
-                            exported_w.fetch_add(batch.len() as u64, Ordering::Relaxed);
-                            if !healthy {
-                                eprintln!("NetDIFT OTLP export recovered");
-                                healthy = true;
+                    let sent = batch.len() as u64;
+                    let (rejected, problem) =
+                        match post_json(&endpoint, allow_remote, body.as_bytes()) {
+                            Ok(a) if a.rejected_spans == 0 => (0, None),
+                            Ok(a) => {
+                                let n = a.rejected_spans.min(sent);
+                                let why = format!(
+                                    "collector rejected {n} of {sent} spans: {:?}",
+                                    a.message
+                                );
+                                (n, Some(why))
                             }
+                            Err(e) => (sent, Some(e)),
+                        };
+                    exported_w.fetch_add(sent - rejected, Ordering::Relaxed);
+                    dropped_w.fetch_add(rejected, Ordering::Relaxed);
+                    // Only log transitions so a failing collector cannot flood stderr.
+                    match problem {
+                        Some(e) if healthy => {
+                            eprintln!("warning: NetDIFT OTLP export failed: {e}");
+                            healthy = false;
                         }
-                        Err(e) => {
-                            dropped_w.fetch_add(batch.len() as u64, Ordering::Relaxed);
-                            // Only log transitions so an unreachable collector cannot flood stderr.
-                            if healthy {
-                                eprintln!("warning: NetDIFT OTLP export failed: {e}");
-                                healthy = false;
-                            }
+                        None if !healthy => {
+                            eprintln!("NetDIFT OTLP export recovered");
+                            healthy = true;
                         }
+                        _ => {}
                     }
                     batch.clear();
                 };
@@ -342,6 +498,9 @@ impl OtlpExporter {
                         }
                         Err(RecvTimeoutError::Disconnected) => {
                             flush(&mut batch);
+                            if let Some(line) = queue_loss.finish() {
+                                eprintln!("{line}");
+                            }
                             return;
                         }
                     }
@@ -352,6 +511,7 @@ impl OtlpExporter {
         Ok(Self {
             tx: Mutex::new(Some(tx)),
             dropped,
+            queue_dropped,
             exported,
             handle: Mutex::new(Some(handle)),
         })
@@ -366,15 +526,18 @@ impl OtlpExporter {
         };
         match tx.try_send(ev.clone()) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            Err(TrySendError::Full(_)) => {
+                self.queue_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 
-    /// Events dropped because the queue was full or the collector rejected them.
+    /// Events dropped because the queue was full or the collector did not accept them.
     pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.dropped.load(Ordering::Relaxed) + self.queue_dropped.load(Ordering::Relaxed)
     }
 
     /// Events the collector accepted.
@@ -495,7 +658,7 @@ mod tests {
         assert_eq!(s0["traceId"], spans[1]["traceId"]);
         assert_ne!(s0["traceId"], spans[2]["traceId"]);
         assert_ne!(s0["spanId"], spans[1]["spanId"]);
-        assert_eq!(s0["traceId"], trace_id_for_session("sess-a"));
+        assert_eq!(s0["traceId"], trace_id_for_session("sess-a", &salt));
         assert_eq!(s0["name"], "netdift.http POST");
         assert_eq!(s0["kind"], SPAN_KIND_CLIENT);
         assert_eq!(s0["startTimeUnixNano"], "1796126400000000000");
@@ -516,12 +679,13 @@ mod tests {
             "evil.example"
         );
 
-        // A different salt (another process) yields different span IDs.
+        // A different salt (another process) yields different trace and span IDs.
         let again = event_to_span(
             &event("nd-00001", "sess-a", Verdict::Block, ProtocolKind::Http),
             &[8u8; 16],
         );
         assert_ne!(again["spanId"], s0["spanId"]);
+        assert_ne!(again["traceId"], s0["traceId"]);
     }
 
     #[test]
@@ -554,7 +718,7 @@ mod tests {
             String::from_utf8(req).unwrap()
         });
 
-        let exporter = OtlpExporter::spawn(&format!("http://{addr}/v1/traces")).unwrap();
+        let exporter = OtlpExporter::spawn(&format!("http://{addr}/v1/traces"), false).unwrap();
         exporter.export(&event("nd-1", "s", Verdict::Block, ProtocolKind::Http));
         exporter.export(&event("nd-2", "s", Verdict::Allow, ProtocolKind::Mcp));
         exporter.shutdown();
@@ -581,10 +745,133 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let unreachable = OtlpExporter::spawn(&format!("http://{closed}")).unwrap();
+        let unreachable = OtlpExporter::spawn(&format!("http://{closed}"), false).unwrap();
         unreachable.export(&event("nd-4", "s", Verdict::Allow, ProtocolKind::Http));
         unreachable.shutdown();
         assert_eq!(unreachable.exported(), 0);
         assert_eq!(unreachable.dropped(), 1);
+    }
+
+    #[test]
+    fn refuses_non_loopback_collectors_unless_allowed() {
+        for ok in ["http://127.0.0.1:1", "http://[::1]:1", "http://LocalHost:1"] {
+            assert!(parse_endpoint(ok).unwrap().is_loopback(), "{ok}");
+        }
+        for remote in [
+            "http://collector.internal:4318",
+            "http://10.0.0.5:4318",
+            "http://0.0.0.0:4318",
+            "http://127.0.0.1.evil.example:4318",
+            "http://localhost.evil.example:4318",
+        ] {
+            let err = OtlpExporter::spawn(remote, false).err().expect(remote);
+            assert!(err.contains("non-loopback"), "{err}");
+        }
+        assert!(OtlpExporter::spawn("http://10.0.0.5:4318", true).is_ok());
+    }
+
+    /// Serve one canned response, holding the connection open until the client closes it.
+    fn collector_replying(response: String) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !req.ends_with(b"}]}]}]}") {
+                let n = s.read(&mut buf).unwrap();
+                assert_ne!(n, 0, "client closed before sending the full request");
+                req.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(response.as_bytes()).unwrap();
+            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn partial_success_counts_rejected_spans_as_dropped() {
+        let body = r#"{"partialSuccess":{"rejectedSpans":"2","errorMessage":"too old"}}"#;
+        let (first, second) = body.split_at(20);
+        let sized = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n",
+            first.len(),
+            second.len()
+        );
+        for response in [sized, chunked] {
+            let (url, collector) = collector_replying(response);
+            let exporter = OtlpExporter::spawn(&url, false).unwrap();
+            for id in ["nd-1", "nd-2", "nd-3"] {
+                exporter.export(&event(id, "s", Verdict::Allow, ProtocolKind::Http));
+            }
+            exporter.shutdown();
+            collector.join().unwrap();
+            assert_eq!((exporter.exported(), exporter.dropped()), (1, 2));
+        }
+
+        assert_eq!(
+            parse_partial_success(br#"{"partialSuccess":{"rejectedSpans":3}}"#).rejected_spans,
+            3
+        );
+        for full in [&b"{}"[..], b"", b"not json", br#"{"partialSuccess":{}}"#] {
+            assert_eq!(parse_partial_success(full), Accepted::default());
+        }
+    }
+
+    #[test]
+    fn queue_loss_is_reported_once_per_episode() {
+        let mut r = QueueLossReporter::default();
+        let t0 = Instant::now();
+        assert_eq!(r.observe(0, t0), None);
+        assert!(r.observe(5, t0).unwrap().contains("queue is full"));
+        assert_eq!(r.observe(9, t0 + Duration::from_secs(5)), None);
+        assert_eq!(r.observe(9, t0 + Duration::from_secs(14)), None);
+        let ended = r.observe(9, t0 + Duration::from_secs(15)).unwrap();
+        assert!(ended.contains("9 events"), "{ended}");
+        assert_eq!(r.observe(9, t0 + Duration::from_secs(60)), None);
+
+        assert!(r.observe(12, t0 + Duration::from_secs(61)).is_some());
+        assert!(r.finish().unwrap().contains("3 events"));
+        assert_eq!(r.finish(), None);
+    }
+
+    #[test]
+    fn queue_overflow_is_counted_while_the_collector_stalls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (resume, stalled) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            stalled.recv().unwrap();
+            for stream in listener.incoming() {
+                let mut s = stream.unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 65536];
+                while !req.ends_with(b"}]}]}]}") {
+                    match s.read(&mut buf) {
+                        Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            }
+        });
+        let exporter = OtlpExporter::spawn(&url, false).unwrap();
+        let ev = event("nd-1", "s", Verdict::Allow, ProtocolKind::Http);
+        for _ in 0..(QUEUE_CAPACITY + 2 * MAX_BATCH) {
+            exporter.export(&ev);
+        }
+        assert!(exporter.queue_dropped.load(Ordering::Relaxed) > 0);
+        resume.send(()).unwrap();
+        exporter.shutdown();
+        assert!(exporter.exported() > 0);
+        assert_eq!(
+            exporter.exported() + exporter.dropped(),
+            (QUEUE_CAPACITY + 2 * MAX_BATCH) as u64
+        );
     }
 }

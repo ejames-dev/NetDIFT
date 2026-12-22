@@ -60,6 +60,10 @@ enum Commands {
         /// (for example http://127.0.0.1:4318/v1/traces)
         #[arg(long)]
         otlp_endpoint: Option<String>,
+        /// Allow --otlp-endpoint to send unencrypted audit events, which can contain secrets
+        /// from blocked requests, to a collector on another machine
+        #[arg(long)]
+        allow_remote_otlp: bool,
         /// Lock all HTTP proxy requests to a single session ID (recommended for single-agent sidecars)
         #[arg(long)]
         lock_session: bool,
@@ -151,6 +155,7 @@ fn main() {
             admin_listen,
             ecs_out,
             otlp_endpoint,
+            allow_remote_otlp,
             lock_session,
             no_client_binding,
             allow_non_loopback,
@@ -161,6 +166,7 @@ fn main() {
             admin_listen,
             ecs_out,
             otlp_endpoint,
+            allow_remote_otlp,
             lock_session,
             !no_client_binding,
             allow_non_loopback,
@@ -266,6 +272,7 @@ fn cmd_serve(
     admin_listen: Option<String>,
     ecs_out: Option<PathBuf>,
     otlp_endpoint: Option<String>,
+    allow_remote_otlp: bool,
     lock_session: bool,
     bind_client_taint: bool,
     allow_non_loopback: bool,
@@ -337,7 +344,17 @@ fn cmd_serve(
     }
 
     if !policy.telemetry.otlp_endpoint.is_empty() {
-        let exporter = Arc::new(OtlpExporter::spawn(&policy.telemetry.otlp_endpoint)?);
+        let exporter = Arc::new(
+            OtlpExporter::spawn(&policy.telemetry.otlp_endpoint, allow_remote_otlp).map_err(
+                |e| {
+                    if allow_remote_otlp {
+                        e
+                    } else {
+                        format!("{e} (use a local collector, or pass --allow-remote-otlp)")
+                    }
+                },
+            )?,
+        );
         println!(
             "NetDIFT exporting OTLP spans to {}",
             policy.telemetry.otlp_endpoint
