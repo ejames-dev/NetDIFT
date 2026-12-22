@@ -14,9 +14,21 @@ Both need root to install, `nftables`, `iproute2`, and systemd. The agent must r
 
 ## Before you start
 
-**HTTPS does not work through NetDIFT yet.** `CONNECT` is refused with `405`, so a locked-down agent cannot call any `https://` address, including hosted model APIs. To give the agent a model, run a gateway that accepts plain HTTP locally and makes the HTTPS call itself, as shown in [Reaching a hosted model](#reaching-a-hosted-model). Do not solve this by opening port 443 in the firewall. That traffic would skip every NetDIFT check.
+**Agents must use `http://` URLs.** Most clients send `CONNECT` for an `https://` URL, and NetDIFT refuses that with `405` because it could not inspect the traffic. For a service that needs HTTPS, set `upstream_tls: true` on its origin and give the agent the `http://` URL. NetDIFT inspects the request and makes the HTTPS connection itself:
 
-**DNS forwarding needs a version newer than v0.2.0.** `--dns-upstream` is not in the v0.2.0 release, so build from `main` until the next one.
+```yaml
+  - name: "ticket-system"
+    host_patterns:
+      - "tickets.example.com"
+    integrity: "semi_trusted"
+    confidentiality: "internal"
+    role: "standard"
+    upstream_tls: true
+```
+
+If the service's certificate comes from an internal CA, put that CA in a PEM file and set `server.upstream_ca_file` to its path. Do not open port 443 in the firewall instead. That traffic would skip every NetDIFT check.
+
+**This guide needs a version newer than v0.2.0.** `--dns-upstream` and `upstream_tls` are not in the v0.2.0 release, so build from `main` until the next one.
 
 **Responses are buffered.** NetDIFT reads a whole response before passing it on, up to 4 MiB, and gives up after `server.io_timeout_ms` (10 seconds by default). Streamed responses arrive all at once. Raise the timeout if your model or tools take longer.
 
@@ -216,7 +228,19 @@ This setup is weaker in two ways:
 
 ## Reaching a hosted model
 
-Run an HTTP-to-HTTPS model gateway on the NetDIFT host, listening on `127.0.0.1:4000`. It holds the provider's API key, so the agent never sees it. Give it a name in the host's `/etc/hosts`:
+There are two ways to do this. In both, raise `server.io_timeout_ms` in `/etc/netdift/policy.yaml` to cover your slowest completion, such as `120000`.
+
+**Whatever the agent puts in a prompt reaches your model provider**, including secrets it has read. The examples set `allow_egress_in_trifecta: true`, which keeps the agent able to think after it has read something confidential and something untrusted.
+
+### Directly
+
+The default policy already sets `upstream_tls: true` for `api.openai.com`, `api.anthropic.com`, and `generativelanguage.googleapis.com`. Set the agent's model base URL to the `http://` form, such as `http://api.openai.com/v1`. For another provider, add its host name to the `llm-inference-api` origin.
+
+The agent holds the API key in this setup. A hijacked agent could misuse that key, or send data to the same provider under an attacker's key. Use a gateway if that matters to you.
+
+### Through a gateway that holds the key
+
+Run a model gateway on the NetDIFT host, listening on `127.0.0.1:4000`. It holds the provider's API key, so the agent never sees it. Give it a name in the host's `/etc/hosts`:
 
 ```text
 127.0.0.1 llm.internal
@@ -234,9 +258,9 @@ Add the name to `/etc/netdift/policy.yaml`, above the final `"*"` entry, because
     allow_egress_in_trifecta: true
 ```
 
-Raise `server.io_timeout_ms` in the same file to cover your slowest completion, such as `120000`. Then set the agent's model base URL to `http://llm.internal:4000`.
+Set the agent's model base URL to `http://llm.internal:4000`, and remove the `llm-inference-api` origin so the agent cannot go around the gateway once it is tainted.
 
-`allow_egress_in_trifecta: true` keeps the agent able to think after it has read something confidential and something untrusted. It also means **whatever the agent puts in a prompt reaches your model provider**, including secrets it has read. Configure the gateway to reach only that provider, and turn off provider-side tools such as web search or URL fetching. Otherwise they become a way out that NetDIFT cannot see.
+Configure the gateway to reach only that provider, and turn off provider-side tools such as web search or URL fetching. Otherwise they become a way out that NetDIFT cannot see.
 
 NetDIFT resolves HTTP targets through the host's own resolver, including `/etc/hosts`, and not through `--dns-upstream`.
 
@@ -266,6 +290,7 @@ For Option B, drop the `NetworkNamespacePath` line, bind the `resolv.conf` path 
 | `curl -m 5 http://10.200.0.1:8091/` | Fails to connect (admin console) |
 | `curl -m 5 http://10.200.0.1:22/` | Fails to connect (other host services) |
 | `curl -x http://10.200.0.1:8090 https://example.com/` | `405` from the proxy |
+| `curl -x http://10.200.0.1:8090 http://api.openai.com/v1/models` | `401` from OpenAI, asking for an API key |
 | `getent ahostsv4 example.com` | The real address |
 | `dig @1.1.1.1 example.com` | Option A: no servers could be reached. Option B: an answer from NetDIFT, because the query is redirected |
 | `ls /run/docker.sock /run/dbus` | No such file |

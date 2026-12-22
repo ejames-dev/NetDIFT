@@ -167,7 +167,27 @@ Limits to plan for:
 
 ---
 
-## 6. Complementary Defense Suite
+## 6. HTTPS to Upstream Servers (`src/tls.rs`)
+
+The proxy inspects a request in plain HTTP, then makes the TLS connection to the upstream server itself. There are two ways to ask for it:
+
+| Request | Result |
+| :--- | :--- |
+| `http://` to an origin with `upstream_tls: true` | Sent over TLS. Port 80 becomes 443, and any other port is kept |
+| `https://` as an absolute proxy target | Sent over TLS, port 443 by default |
+| `CONNECT` | Refused with `405`, because the proxy could not inspect the traffic inside |
+
+Most HTTP clients send `CONNECT` when given an `https://` URL and a proxy, so `upstream_tls` with an `http://` URL is the usual route.
+
+- **The same rules apply.** Policy, taint, and declassification checks run before any connection is made, and the private-address check applies to TLS connections too.
+- **Certificates are always checked**, including name and expiry, against Mozilla's root certificates and any in `server.upstream_ca_file`. The proxy does not start if that file is unreadable or contains no certificates. The operating system's certificate store is not used, and there is no setting to turn checks off.
+- **No plaintext fallback.** A failed handshake returns `502` with `upstream_tls_error`. A response cut off before it is complete is also an error.
+- **Revocation is not checked** (neither OCSP nor CRLs).
+- **The agent's side is still plain HTTP.** Credentials travel unencrypted between the agent and the proxy, so keep that link on one machine or an isolated network.
+
+---
+
+## 7. Complementary Defense Suite
 
 `NetDIFT` completes a 3-layer defensive architecture against hybrid human + agentic threats:
 

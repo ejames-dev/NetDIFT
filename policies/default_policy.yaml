@@ -11,11 +11,15 @@ server:
   session_ttl_minutes: 120
   max_provenance_hops: 8
   declassification_ttl_seconds: 300
+  # PEM file of extra CAs to trust for upstream TLS, such as an internal CA.
+  upstream_ca_file: ""
 
 # Classify network origins along the 2D Epistemic Lattice:
 #   Integrity (Biba):         trusted | semi_trusted | untrusted
 #   Confidentiality (BLP):    public  | internal     | confidential
 #   Role:                     standard | control_plane | peer_agent | mcp_server | external
+# Set upstream_tls: true to reach an origin over TLS (port 443 by default) when the agent
+# requests it with http://.
 origins:
   - name: "internal-vault"
     host_patterns:
@@ -74,6 +78,7 @@ origins:
     confidentiality: "public"
     role: "standard"
     allow_egress_in_trifecta: true
+    upstream_tls: true
 
   - name: "public-github"
     host_patterns:

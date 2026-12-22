@@ -50,6 +50,10 @@ pub struct ServerConfig {
     pub max_provenance_hops: u8,
     #[serde(default = "default_declassification_ttl_seconds")]
     pub declassification_ttl_seconds: u64,
+    /// PEM file of extra certificate authorities to trust for upstream TLS, for example an
+    /// internal CA. Mozilla's root certificates are always trusted.
+    #[serde(default)]
+    pub upstream_ca_file: String,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -75,6 +79,7 @@ impl std::fmt::Debug for ServerConfig {
                 "declassification_ttl_seconds",
                 &self.declassification_ttl_seconds,
             )
+            .field("upstream_ca_file", &self.upstream_ca_file)
             .finish()
     }
 }
@@ -92,6 +97,7 @@ impl Default for ServerConfig {
             session_ttl_minutes: default_session_ttl_minutes(),
             max_provenance_hops: default_max_provenance_hops(),
             declassification_ttl_seconds: default_declassification_ttl_seconds(),
+            upstream_ca_file: String::new(),
         }
     }
 }
@@ -121,6 +127,11 @@ pub struct OriginRule {
     pub role: OriginRole,
     #[serde(default)]
     pub allow_egress_in_trifecta: bool,
+    /// Connect to this origin over TLS even when the client asks for `http://`, using port 443
+    /// unless the request names another port. Most HTTP clients never send `https://` requests
+    /// to a proxy in a form it can inspect, so this lets them reach HTTPS-only services.
+    #[serde(default)]
+    pub upstream_tls: bool,
 }
 
 impl OriginRule {
@@ -417,6 +428,7 @@ impl PolicyConfig {
             confidentiality: Confidentiality::Public,
             role: OriginRole::External,
             allow_egress_in_trifecta: false,
+            upstream_tls: false,
         }
     }
 
@@ -598,6 +610,7 @@ fn default_origins() -> Vec<OriginRule> {
             confidentiality: Confidentiality::Confidential,
             role: OriginRole::ControlPlane,
             allow_egress_in_trifecta: false,
+            upstream_tls: false,
         },
         OriginRule {
             name: "internal-cicd".to_string(),
@@ -611,6 +624,7 @@ fn default_origins() -> Vec<OriginRule> {
             confidentiality: Confidentiality::Internal,
             role: OriginRole::ControlPlane,
             allow_egress_in_trifecta: false,
+            upstream_tls: false,
         },
         OriginRule {
             name: "internal-mcp-admin".to_string(),
@@ -619,6 +633,7 @@ fn default_origins() -> Vec<OriginRule> {
             confidentiality: Confidentiality::Internal,
             role: OriginRole::McpServer,
             allow_egress_in_trifecta: false,
+            upstream_tls: false,
         },
         OriginRule {
             name: "peer-agents".to_string(),
@@ -630,6 +645,7 @@ fn default_origins() -> Vec<OriginRule> {
             confidentiality: Confidentiality::Internal,
             role: OriginRole::PeerAgent,
             allow_egress_in_trifecta: true,
+            upstream_tls: false,
         },
         OriginRule {
             name: "internal-docs".to_string(),
@@ -638,6 +654,7 @@ fn default_origins() -> Vec<OriginRule> {
             confidentiality: Confidentiality::Public,
             role: OriginRole::Standard,
             allow_egress_in_trifecta: true,
+            upstream_tls: false,
         },
         OriginRule {
             name: "llm-inference-api".to_string(),
@@ -650,6 +667,7 @@ fn default_origins() -> Vec<OriginRule> {
             confidentiality: Confidentiality::Public,
             role: OriginRole::Standard,
             allow_egress_in_trifecta: true,
+            upstream_tls: true,
         },
         OriginRule {
             name: "public-github".to_string(),
@@ -662,6 +680,7 @@ fn default_origins() -> Vec<OriginRule> {
             confidentiality: Confidentiality::Public,
             role: OriginRole::External,
             allow_egress_in_trifecta: false,
+            upstream_tls: false,
         },
         OriginRule {
             name: "external-webhooks-and-web".to_string(),
@@ -670,6 +689,7 @@ fn default_origins() -> Vec<OriginRule> {
             confidentiality: Confidentiality::Public,
             role: OriginRole::External,
             allow_egress_in_trifecta: false,
+            upstream_tls: false,
         },
     ]
 }

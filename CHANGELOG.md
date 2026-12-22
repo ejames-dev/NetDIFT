@@ -8,7 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - **DNS forwarding (`src/dns_forward.rs`):** `netdift serve --dns-upstream <ip[:port]>` (or `dns.upstream` in the policy) resolves allowed queries through an upstream server instead of answering `127.0.0.1`. Outbound queries are rebuilt from the name, type, and class alone. `TXT` and other types outside a short list are refused (`dns_type_not_forwarded`), and external names that resolve to private addresses are blocked (`dns_private_ip_block`). Forwarding is off by default. A new `dns_reply` fuzz target covers upstream replies.
+- **HTTPS to upstream servers (`src/tls.rs`):** The proxy can now connect to upstream servers over TLS 1.2 or 1.3 and checks their certificates against Mozilla's root certificates, plus any in `server.upstream_ca_file`. An origin with `upstream_tls: true` is reached over HTTPS when the agent asks for `http://`, and `https://` targets sent directly to the proxy are accepted instead of getting `501`. A TLS failure returns `502` with `upstream_tls_error` and never falls back to plain HTTP. `CONNECT` is still refused with `405`. This adds the `rustls`, `aws-lc-rs`, and `webpki-roots` dependencies and about 2 MB to the binary, and building from source now needs a C compiler.
 - **Deployment guide (`docs/DEPLOYMENT.md`):** How to make NetDIFT an agent's only network path on Linux, using a network namespace or per-user `nftables` rules, with systemd units, a setup for reaching a hosted model, and checks to confirm nothing bypasses it.
+
+### Changed
+- **Behavior change:** The default policy sets `upstream_tls: true` for `api.openai.com`, `api.anthropic.com`, and `generativelanguage.googleapis.com`, so `http://` requests to them now go to port 443 over TLS. Existing policy files are unaffected until you add the setting.
 
 ## [0.2.0] - 2026-12-22
 

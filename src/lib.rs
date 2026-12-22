@@ -14,4 +14,5 @@ pub mod provenance;
 pub mod proxy;
 pub mod report;
 pub mod store;
+mod tls;
 pub mod yamlmini;
