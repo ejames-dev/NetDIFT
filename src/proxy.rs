@@ -12,7 +12,7 @@ use crate::tunnel;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -42,7 +42,7 @@ pub struct ProxyOptions {
 }
 
 /// Spawn the bounded HTTP/MCP/A2A enforcement proxy on `bind_addr`.
-/// Uses a non-blocking accept loop checking `stop` every ~25ms for crisp shutdown.
+/// The returned handle finishes shortly after `stop` is set, and no connection is served after that.
 pub fn spawn_proxy_server(
     bind_addr: &str,
     evaluator: Arc<Evaluator>,
@@ -55,21 +55,19 @@ pub fn spawn_proxy_server(
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("proxy local_addr: {e}"))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("set proxy nonblocking: {e}"))?;
-
     let max_conns = evaluator.policy().server.max_connections.max(1);
     let active_conns = Arc::new(AtomicUsize::new(0));
     let opts = Arc::new(opts);
 
-    let handle = thread::Builder::new()
+    let accept_stop = Arc::clone(&stop);
+    let accept = thread::Builder::new()
         .name("netdift-proxy".to_string())
         .spawn(move || {
+            let stop = accept_stop;
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
+                    Ok(_) if stop.load(Ordering::Relaxed) => break,
                     Ok((mut stream, peer)) => {
-                        let _ = stream.set_nonblocking(false);
                         let permit = match ConnectionPermit::try_acquire(
                             Arc::clone(&active_conns),
                             max_conns,
@@ -98,9 +96,6 @@ pub fn spawn_proxy_server(
                                 handle_client(stream, peer, &eval, &options, &tls_config);
                             });
                     }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(25));
-                    }
                     Err(_) => {
                         if stop.load(Ordering::Relaxed) {
                             break;
@@ -111,8 +106,43 @@ pub fn spawn_proxy_server(
             }
         })
         .map_err(|e| format!("spawn proxy thread: {e}"))?;
+    let handle = thread::Builder::new()
+        .name("netdift-proxy-stop".to_string())
+        .spawn(move || stop_accepting(accept, local_addr, &stop))
+        .map_err(|e| format!("spawn proxy stop thread: {e}"))?;
 
     Ok((local_addr, handle))
+}
+
+/// Return once `stop` is set and `accept` has ended.
+///
+/// `accept` blocks, so that a new connection never waits for a poll, and it cannot see `stop`
+/// change. Connecting to `listener` wakes it. That fails if the address has been removed from
+/// the machine, so this gives up after a second rather than hang the caller.
+fn stop_accepting(accept: JoinHandle<()>, listener: SocketAddr, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) && !accept.is_finished() {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !accept.is_finished() && Instant::now() < deadline {
+        let _ = TcpStream::connect_timeout(&wake_addr(listener), Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(5));
+    }
+    if accept.is_finished() {
+        if let Err(panic) = accept.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+/// Windows cannot connect to an unspecified address such as `0.0.0.0`.
+fn wake_addr(mut listener: SocketAddr) -> SocketAddr {
+    if listener.ip().is_unspecified() {
+        listener.set_ip(match listener {
+            SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    listener
 }
 
 struct ConnectionPermit {
@@ -3075,6 +3105,76 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(empty.contains("contains no certificates"), "{empty}");
         assert!(tls::client_config(&path.to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn new_connections_are_served_without_a_polling_delay() {
+        let (up, _) = spawn_echo_server();
+        let (proxy, _) = spawn_connect_proxy(up, |_| {});
+        let mut times: Vec<Duration> = (0..21)
+            .map(|_| {
+                let started = Instant::now();
+                assert!(send_raw_http(proxy, "CONNECT / HTTP/1.1\r\n\r\n").contains(" 400 "));
+                started.elapsed()
+            })
+            .collect();
+        // Polling every 25 ms makes every request but the first wait, so a few quick ones prove
+        // there is none, however slow the machine is.
+        times.sort();
+        assert!(times[2] < Duration::from_millis(10), "{times:?}");
+    }
+
+    #[test]
+    fn stopping_does_not_hang_when_accept_cannot_be_woken() {
+        let unused = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let accept = thread::spawn(move || {
+            let _ = blocked.recv();
+        });
+        let started = Instant::now();
+        stop_accepting(accept, unused, &AtomicBool::new(true));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        drop(release);
+    }
+
+    #[test]
+    fn idle_proxy_stops_when_asked() {
+        for (bound, wake) in [
+            ("0.0.0.0:80", "127.0.0.1:80"),
+            ("[::]:80", "[::1]:80"),
+            ("10.0.0.1:80", "10.0.0.1:80"),
+            ("[fe80::1%2]:80", "[fe80::1%2]:80"),
+        ] {
+            assert_eq!(wake_addr(bound.parse().unwrap()), wake.parse().unwrap());
+        }
+
+        let codec = Arc::new(ProvenanceCodec::new(b"netdift-stop-test-secret!!", 8).unwrap());
+        let eval = Arc::new(Evaluator::new(
+            Arc::new(PolicyConfig::default()),
+            codec,
+            SessionStore::new(120, 500),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (addr, handle) = spawn_proxy_server(
+            "127.0.0.1:0",
+            eval,
+            ProxyOptions::default(),
+            Arc::clone(&stop),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(!handle.is_finished());
+        stop.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() {
+            assert!(Instant::now() < deadline, "proxy did not stop");
+            thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().unwrap();
+        TcpListener::bind(addr).expect("port is released");
     }
 
     fn spawn_connect_proxy(
