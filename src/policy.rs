@@ -160,8 +160,12 @@ impl OriginRule {
 
     /// Whether tunnels to this origin may use Encrypted Client Hello.
     pub fn accepts_encrypted_client_hello(&self) -> bool {
-        self.allow_encrypted_client_hello
-            && self.allow_connect
+        self.allow_encrypted_client_hello && self.can_accept_encrypted_client_hello()
+    }
+
+    /// Whether `allow_encrypted_client_hello` would be valid on this origin.
+    pub fn can_accept_encrypted_client_hello(&self) -> bool {
+        self.allow_connect
             && self.role == OriginRole::External
             && self.integrity == Integrity::Untrusted
             && !self.allow_egress_in_trifecta
