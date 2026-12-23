@@ -6,10 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
 ### Added
 - **Chrome and Edge through tunnels:** Setting `allow_encrypted_client_hello: true` on an origin with `allow_connect: true` accepts the Encrypted Client Hello that these browsers always send. The visible server name must still match the approved host, but a client can hide a different name inside, so a hijacked agent could reach another site on the same CDN. Off by default, and accepted only on untrusted external origins without `allow_egress_in_trifecta`. `OriginRule` has a new public field, so code that builds it field by field needs updating.
 
 ### Changed
+- **Audit log wording:** `connect_closed` now reads `Tunnel closed after ...` with the byte counts before the host, so a long host name cannot cut them off.
 - **Benchmark output:** `netdift bench` now labels its summary time `Time per Counted Evaluation` instead of `Mean Wire Overhead`, because it does not measure the network. Scripts that read the old label need updating.
 
 ### Fixed

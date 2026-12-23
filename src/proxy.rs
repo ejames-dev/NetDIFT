@@ -677,9 +677,14 @@ fn run_tunnel(
         h.map_err(|msg| ("connect_handshake_refused", msg))
             .and_then(|h| {
                 if h.encrypted && !origin.accepts_encrypted_client_hello() {
+                    let hint = if origin.can_accept_encrypted_client_hello() {
+                        "to accept it, set allow_encrypted_client_hello: true on the origin"
+                    } else {
+                        "it can only be accepted on an untrusted external origin without allow_egress_in_trifecta"
+                    };
                     return Err((
                         "connect_handshake_refused",
-                        "the client uses Encrypted Client Hello, which can hide the real server name; to accept it, set allow_encrypted_client_hello: true on the origin".to_string(),
+                        format!("the client uses Encrypted Client Hello, which can hide the real server name; {hint}"),
                     ));
                 }
                 tunnel::check_server_name(&h, &req.target_host)
@@ -732,7 +737,7 @@ fn run_tunnel(
             Verdict::Allow,
             CONNECT_CLOSED_RULE,
             &format!(
-                "{hidden_name_note}Tunnel to {} closed {traffic}",
+                "{hidden_name_note}Tunnel closed {traffic}: {}",
                 req.target_path
             ),
         ),
@@ -3487,7 +3492,9 @@ mod tests {
             let mut reply = Vec::new();
             let _ = tunnel.read_to_end(&mut reply);
             assert_eq!(reply, tunnel::TLS_ALERT_ACCESS_DENIED, "{target}");
-            wait_for_rule(&eval, rule);
+            let reason = wait_for_rule(&eval, rule);
+            // api.openai.com is trusted, so the setting would be rejected there.
+            assert!(!reason.contains("allow_encrypted_client_hello"), "{reason}");
         }
         assert!(seen.lock().unwrap().is_empty());
 
