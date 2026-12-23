@@ -62,8 +62,8 @@ verify it:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf netdift-v0.3.0-x86_64-unknown-linux-musl.tar.gz
-./netdift-v0.3.0-x86_64-unknown-linux-musl/netdift demo
+tar -xzf netdift-v0.3.1-x86_64-unknown-linux-musl.tar.gz
+./netdift-v0.3.1-x86_64-unknown-linux-musl/netdift demo
 ```
 
 ### Build from source
@@ -140,7 +140,7 @@ Run `./target/release/netdift bench --sessions 10` to reproduce locally:
 
 Each time is the median of 63 runs of v0.3.0 on Windows 11 with an Intel i5-13400F, using its performance cores. The summary time is the average of the five cohort times in each run, with every cohort weighted equally, and then the median across runs. On the efficiency cores it is about 19 µs, so expect results to vary between machines and runs.
 
-**These times are not the cost of a single policy decision, or the delay added to a request.** Each cohort's total time is divided by its "Evaluated" count, and that total includes work such as tainting the session and recording responses. The cross-agent cohort makes two policy decisions for each one it counts. The benchmark calls the policy engine directly, without the network. In v0.3.0 its output calls the summary time "Mean Wire Overhead". On the same machine, a request through the v0.3.0 proxy typically takes 12 to 24 ms longer than a direct one, because that version checks for new connections every 25 ms. After v0.3.0 the proxy accepts connections as they arrive, and the added time is typically under 1 ms.
+**These times are not the cost of a single policy decision, or the delay added to a request.** Each cohort's total time is divided by its "Evaluated" count, and that total includes work such as tainting the session and recording responses. The cross-agent cohort makes two policy decisions for each one it counts. The benchmark calls the policy engine directly, without the network. In v0.3.0 its output calls the summary time "Mean Wire Overhead". On the same machine, a request through the v0.3.0 proxy typically takes 12 to 24 ms longer than a direct one, because that version checks for new connections every 25 ms. Since v0.3.1 the proxy accepts connections as they arrive, and the added time is typically under 1 ms.
 
 ---
 
@@ -199,8 +199,11 @@ CI runs every target for 2 minutes on each push and pull request, and for 30 min
 - [x] TLS connections from the proxy to upstream servers (`upstream_tls`)
 - [x] `CONNECT` with host-level policy only, audited as uninspected (`allow_connect`, off by default)
 
-### v0.4.0: TLS inspection
+### v0.3.1: Browser agents
 - [x] Chrome and Edge through `CONNECT` tunnels (`allow_encrypted_client_hello`, off by default)
+- [x] Accept proxy connections without a polling delay
+
+### v0.4.0: TLS inspection
 - [ ] Optional inspection of `CONNECT` tunnels with an explicitly configured enterprise CA
 
 ### v0.5.0: Persistence and scale-out
