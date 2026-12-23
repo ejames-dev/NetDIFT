@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+- **Benchmark output:** `netdift bench` now labels its summary time `Time per Counted Evaluation` instead of `Mean Wire Overhead`, because it does not measure the network. Scripts that read the old label need updating.
+
+### Fixed
+- **Proxy delay (`src/proxy.rs`):** The proxy checked for new connections every 25 ms, which added up to 25 ms to each request. It now accepts them as they arrive. In a local test, the typical added time fell from 12 to 24 ms to under 1 ms, with no more idle CPU use.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

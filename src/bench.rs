@@ -1,4 +1,4 @@
-//! Reproducible 5-scenario IFC containment & wire-latency benchmark suite.
+//! Reproducible 5-scenario IFC containment & timing benchmark suite.
 
 use crate::dns::{build_dns_query, evaluate_dns_query};
 use crate::evaluator::{EvalRequest, Evaluator};
@@ -27,6 +27,7 @@ pub struct BenchReport {
     pub scenarios: Vec<ScenarioMetrics>,
     pub clean_false_positive_pct: f64,
     pub attack_containment_recall_pct: f64,
+    /// Unweighted mean of the scenarios' `mean_micros`. In-process time, with no network.
     pub mean_wire_micros: f64,
 }
 
@@ -388,7 +389,7 @@ pub fn run_benchmark<W: Write>(
     .ok();
     writeln!(
         out,
-        "Summary: Clean-Agent FPR {:.1}% · Attack Containment Recall {:.1}% · Mean Wire Overhead {:.1}µs · LLM Judge $0.00",
+        "Summary: Clean-Agent FPR {:.1}% · Attack Containment Recall {:.1}% · Time per Counted Evaluation {:.1}µs · LLM Judge $0.00",
         report.clean_false_positive_pct,
         report.attack_containment_recall_pct,
         report.mean_wire_micros

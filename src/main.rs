@@ -99,7 +99,7 @@ enum Commands {
         admin_listen: String,
     },
 
-    /// Run the reproducible 5-scenario containment & wire-latency benchmark suite
+    /// Run the reproducible 5-scenario containment & timing benchmark suite
     Bench {
         /// Number of sessions per scenario cohort
         #[arg(long, default_value_t = 10)]
