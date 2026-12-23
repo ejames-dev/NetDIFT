@@ -25,6 +25,9 @@ pub(crate) const TLS_ALERT_ACCESS_DENIED: [u8; 7] = [21, 3, 3, 0, 2, 2, 49];
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ClientHello {
     pub(crate) server_name: Option<String>,
+    /// Whether an Encrypted Client Hello is present. It may hold a different server name, or
+    /// random filler that browsers send on purpose; the two cannot be told apart.
+    pub(crate) encrypted: bool,
 }
 
 /// Parse the ClientHello at the start of `data`. Returns `Ok(None)` when more bytes are
@@ -88,6 +91,7 @@ fn parse_client_hello_body(body: &[u8]) -> Option<Result<ClientHello, String>> {
     r.vec16()?;
     r.vec8()?;
     let mut server_name = None;
+    let mut encrypted = false;
     if !r.0.is_empty() {
         let mut extensions = Reader(r.vec16()?);
         while !extensions.0.is_empty() {
@@ -110,9 +114,11 @@ fn parse_client_hello_body(body: &[u8]) -> Option<Result<ClientHello, String>> {
                     }
                     server_name = Some(String::from_utf8_lossy(name).into_owned());
                 }
-                EXT_ENCRYPTED_CLIENT_HELLO | EXT_ENCRYPTED_SERVER_NAME => {
+                EXT_ENCRYPTED_CLIENT_HELLO if encrypted => return None,
+                EXT_ENCRYPTED_CLIENT_HELLO => encrypted = true,
+                EXT_ENCRYPTED_SERVER_NAME => {
                     return Some(Err(
-                        "the client uses Encrypted Client Hello, which can hide the real server name"
+                        "the client uses encrypted SNI, which hides the real server name"
                             .to_string(),
                     ));
                 }
@@ -120,7 +126,10 @@ fn parse_client_hello_body(body: &[u8]) -> Option<Result<ClientHello, String>> {
             }
         }
     }
-    r.0.is_empty().then_some(Ok(ClientHello { server_name }))
+    r.0.is_empty().then_some(Ok(ClientHello {
+        server_name,
+        encrypted,
+    }))
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -299,6 +308,11 @@ pub(crate) mod tests {
         out
     }
 
+    /// A ClientHello for `host` that also carries an Encrypted Client Hello, as browsers send.
+    pub(crate) fn browser_client_hello(host: &str) -> Vec<u8> {
+        hello_with(&[(0, &sni(host.as_bytes())), (0xfe0d, &[0; 200])])
+    }
+
     fn hello_with(extensions: &[(u16, &[u8])]) -> Vec<u8> {
         let vec16 = |b: &[u8]| [&(b.len() as u16).to_be_bytes()[..], b].concat();
         let mut ext = Vec::new();
@@ -334,6 +348,7 @@ pub(crate) mod tests {
         let whole = real_client_hello("api.example.com");
         let expected = Ok(Some(ClientHello {
             server_name: Some("api.example.com".to_string()),
+            encrypted: false,
         }));
         assert_eq!(parse_client_hello(&whole), expected);
         for cut in 0..whole.len() {
@@ -364,7 +379,11 @@ pub(crate) mod tests {
             ("two names", hello_with(&[(0, &two_names)])),
             ("empty name", hello_with(&[(0, &sni(b""))])),
             ("non-ascii", hello_with(&[(0, &sni(b"\xff"))])),
-            ("ech", hello_with(&[(0, &good), (0xfe0d, &[1])])),
+            (
+                "duplicate ech",
+                hello_with(&[(0, &good), (0xfe0d, &[1]), (0xfe0d, &[1])]),
+            ),
+            ("esni", hello_with(&[(0, &good), (0xffce, &[1])])),
             ("http", b"GET / HTTP/1.1\r\n".to_vec()),
             ("ssh", b"S".to_vec()),
             ("alert", vec![21, 3, 3, 0, 2, 2, 49]),
@@ -384,11 +403,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reports_encrypted_client_hello_and_the_visible_name() {
+        let hello = parse_client_hello(&browser_client_hello("a.example"))
+            .unwrap()
+            .unwrap();
+        assert!(hello.encrypted);
+        assert_eq!(hello.server_name.as_deref(), Some("a.example"));
+    }
+
+    #[test]
     fn server_name_must_match_the_approved_host() {
         let named = |n: &str| ClientHello {
             server_name: Some(n.to_string()),
+            encrypted: false,
         };
-        let unnamed = ClientHello { server_name: None };
+        let unnamed = ClientHello {
+            server_name: None,
+            encrypted: false,
+        };
         assert!(check_server_name(&named("API.example.com"), "api.example.com").is_ok());
         assert!(check_server_name(&unnamed, "192.0.2.1").is_ok());
         assert!(check_server_name(&unnamed, "2001:db8::1").is_ok());

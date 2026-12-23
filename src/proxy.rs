@@ -646,12 +646,23 @@ fn run_tunnel(
     let checked = read_client_hello(&mut client, &mut hello, Instant::now() + timeout).map(|h| {
         h.map_err(|msg| ("connect_handshake_refused", msg))
             .and_then(|h| {
+                if h.encrypted && !origin.allow_encrypted_client_hello {
+                    return Err((
+                        "connect_handshake_refused",
+                        "the client uses Encrypted Client Hello, which can hide the real server name; to accept it, set allow_encrypted_client_hello: true on the origin".to_string(),
+                    ));
+                }
                 tunnel::check_server_name(&h, &req.target_host)
-                    .map_err(|msg| ("connect_server_name_mismatch", msg))
+                    .map_err(|msg| ("connect_server_name_mismatch", msg))?;
+                Ok(h.encrypted)
             })
     });
+    let mut hidden_name_note = "";
     let relayed = match checked {
-        Some(Ok(())) => {
+        Some(Ok(encrypted)) => {
+            if encrypted {
+                hidden_name_note = "; the handshake used Encrypted Client Hello, so it may have named another server";
+            }
             let idle = evaluator.policy().server.tunnel_idle_timeout_seconds.max(1);
             tunnel::relay(
                 &client,
@@ -684,12 +695,15 @@ fn run_tunnel(
         Some((rule_id, reason)) => record(
             Verdict::Block,
             rule_id,
-            &format!("Tunnel cut {traffic}: {reason}"),
+            &format!("Tunnel cut {traffic}: {reason}{hidden_name_note}"),
         ),
         None => record(
             Verdict::Allow,
             CONNECT_CLOSED_RULE,
-            &format!("Tunnel to {} closed {traffic}", req.target_path),
+            &format!(
+                "Tunnel to {} closed {traffic}{hidden_name_note}",
+                req.target_path
+            ),
         ),
     }
 }
@@ -3333,6 +3347,56 @@ mod tests {
         assert_eq!(tunnel.read(&mut [0]).unwrap_or(0), 0);
         assert!(started.elapsed() < Duration::from_secs(4));
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn encrypted_client_hello_is_accepted_only_where_allowed() {
+        let (up, seen) = spawn_echo_server();
+        let hello = crate::tunnel::tests::browser_client_hello("site.example");
+
+        let (off, eval) = spawn_connect_proxy(up, |_| {});
+        let (mut tunnel, _) = open_tunnel(off, "site.example:443", &hello);
+        let mut reply = Vec::new();
+        let _ = tunnel.read_to_end(&mut reply);
+        assert_eq!(reply, tunnel::TLS_ALERT_ACCESS_DENIED);
+        let reason = wait_for_rule(&eval, "connect_handshake_refused");
+        assert!(reason.contains("allow_encrypted_client_hello"), "{reason}");
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Only the external origin, which covers site.example but not api.openai.com.
+        let (on, eval) = spawn_connect_proxy(up, |p| {
+            for origin in &mut p.origins {
+                origin.allow_encrypted_client_hello = origin.role == OriginRole::External;
+            }
+        });
+        for (target, name, rule) in [
+            (
+                "site.example:443",
+                "attacker.example",
+                "connect_server_name_mismatch",
+            ),
+            (
+                "api.openai.com:443",
+                "api.openai.com",
+                "connect_handshake_refused",
+            ),
+        ] {
+            let data = crate::tunnel::tests::browser_client_hello(name);
+            let (mut tunnel, _) = open_tunnel(on, target, &data);
+            let mut reply = Vec::new();
+            let _ = tunnel.read_to_end(&mut reply);
+            assert_eq!(reply, tunnel::TLS_ALERT_ACCESS_DENIED, "{target}");
+            wait_for_rule(&eval, rule);
+        }
+        assert!(seen.lock().unwrap().is_empty());
+
+        let (mut tunnel, _) = open_tunnel(on, "site.example:443", &hello);
+        let mut echoed = vec![0u8; hello.len()];
+        tunnel.read_exact(&mut echoed).unwrap();
+        assert_eq!(echoed, hello);
+        drop(tunnel);
+        let reason = wait_for_rule(&eval, "connect_closed");
+        assert!(reason.contains("Encrypted Client Hello"), "{reason}");
     }
 
     #[test]

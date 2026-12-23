@@ -191,7 +191,7 @@ With `allow_connect: true` on an origin, a client can use a normal `https://` UR
 
 - **A tunnel counts as a write.** NetDIFT cannot tell a read from a write inside it, so the rules for writes apply. They are checked against the label the session will have after reading from the origin. For example, a session holding confidential data cannot open a tunnel to an external site, although it could send that site a plain `GET`.
 - **The check repeats while the tunnel is open**, before each piece of data is passed on in either direction. If the agent reads a secret after opening a tunnel, even under another session ID when client binding is on, the tunnel is cut before anything more leaves.
-- **The TLS handshake must name the approved host.** Many sites share one CDN address, so otherwise a tunnel to an approved host could reach a different site. Traffic that is not TLS is refused, and so is a handshake with Encrypted Client Hello, because it can hide the real name. Rules: `connect_server_name_mismatch` and `connect_handshake_refused`.
+- **The TLS handshake must name the approved host.** Many sites share one CDN address, so otherwise a tunnel to an approved host could reach a different site. Traffic that is not TLS is refused, and so is a handshake with Encrypted Client Hello unless the origin sets `allow_encrypted_client_hello: true`. Rules: `connect_server_name_mismatch` and `connect_handshake_refused`.
 - **MCP servers and peer agents are excluded**, because their rules depend on reading each request.
 - **Declassification tokens do not work for tunnels.** A token approves one request, and a tunnel can carry any number.
 - **Audit.** `allow_connect_uninspected` is recorded on opening and `connect_closed`, with byte counts, on closing. A tunnel that is cut is recorded as blocked under the rule that cut it.
@@ -200,7 +200,7 @@ Limits to plan for:
 
 - NetDIFT cannot see the `Host` header inside the tunnel. If a CDN serves a different site from the one in the handshake, NetDIFT will not notice. Most large CDNs reject this.
 - NetDIFT does not check the server's certificate for a tunnel. The client does.
-- Chrome and Edge always send Encrypted Client Hello, so they do not work through tunnels.
+- Chrome and Edge always send Encrypted Client Hello, so they need `allow_encrypted_client_hello: true`. When the site does not support it, the browser sends random filler that looks the same as the real thing. The visible name must still match the approved host. A client that uses the real thing can hide a different name inside, so a hijacked agent could reach another site on the same provider, such as a shared CDN. Taint checks still cut the tunnel, and `connect_closed` notes when Encrypted Client Hello was used.
 - Each open tunnel uses one of the `server.max_connections` slots (64 by default) until it closes or has been idle for `server.tunnel_idle_timeout_seconds` (300 by default).
 
 ---

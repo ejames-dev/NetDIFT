@@ -200,6 +200,7 @@ CI runs every target for 2 minutes on each push and pull request, and for 30 min
 - [x] `CONNECT` with host-level policy only, audited as uninspected (`allow_connect`, off by default)
 
 ### v0.4.0: TLS inspection
+- [x] Chrome and Edge through `CONNECT` tunnels (`allow_encrypted_client_hello`, off by default)
 - [ ] Optional inspection of `CONNECT` tunnels with an explicitly configured enterprise CA
 
 ### v0.5.0: Persistence and scale-out

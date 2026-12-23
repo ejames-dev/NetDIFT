@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Chrome and Edge through tunnels:** Setting `allow_encrypted_client_hello: true` on an origin with `allow_connect: true` accepts the Encrypted Client Hello that these browsers always send. The visible server name must still match the approved host, but a client can hide a different name inside, so a hijacked agent could reach another site on the same CDN. Off by default. `OriginRule` has a new public field, so code that builds it field by field needs updating.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added
