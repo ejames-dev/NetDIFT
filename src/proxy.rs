@@ -646,7 +646,7 @@ fn run_tunnel(
     let checked = read_client_hello(&mut client, &mut hello, Instant::now() + timeout).map(|h| {
         h.map_err(|msg| ("connect_handshake_refused", msg))
             .and_then(|h| {
-                if h.encrypted && !origin.allow_encrypted_client_hello {
+                if h.encrypted && !origin.accepts_encrypted_client_hello() {
                     return Err((
                         "connect_handshake_refused",
                         "the client uses Encrypted Client Hello, which can hide the real server name; to accept it, set allow_encrypted_client_hello: true on the origin".to_string(),
@@ -657,11 +657,12 @@ fn run_tunnel(
                 Ok(h.encrypted)
             })
     });
+    // Goes first, because stored reasons are cut off at 256 characters.
     let mut hidden_name_note = "";
     let relayed = match checked {
         Some(Ok(encrypted)) => {
             if encrypted {
-                hidden_name_note = "; the handshake used Encrypted Client Hello, so it may have named another server";
+                hidden_name_note = "Encrypted Client Hello present, real site name unproven. ";
             }
             let idle = evaluator.policy().server.tunnel_idle_timeout_seconds.max(1);
             tunnel::relay(
@@ -695,13 +696,13 @@ fn run_tunnel(
         Some((rule_id, reason)) => record(
             Verdict::Block,
             rule_id,
-            &format!("Tunnel cut {traffic}: {reason}{hidden_name_note}"),
+            &format!("{hidden_name_note}Tunnel cut {traffic}: {reason}"),
         ),
         None => record(
             Verdict::Allow,
             CONNECT_CLOSED_RULE,
             &format!(
-                "Tunnel to {} closed {traffic}{hidden_name_note}",
+                "{hidden_name_note}Tunnel to {} closed {traffic}",
                 req.target_path
             ),
         ),
@@ -3396,7 +3397,7 @@ mod tests {
         assert_eq!(echoed, hello);
         drop(tunnel);
         let reason = wait_for_rule(&eval, "connect_closed");
-        assert!(reason.contains("Encrypted Client Hello"), "{reason}");
+        assert!(reason.starts_with("Encrypted Client Hello"), "{reason}");
     }
 
     #[test]

@@ -200,7 +200,7 @@ Limits to plan for:
 
 - NetDIFT cannot see the `Host` header inside the tunnel. If a CDN serves a different site from the one in the handshake, NetDIFT will not notice. Most large CDNs reject this.
 - NetDIFT does not check the server's certificate for a tunnel. The client does.
-- Chrome and Edge always send Encrypted Client Hello, so they need `allow_encrypted_client_hello: true`. When the site does not support it, the browser sends random filler that looks the same as the real thing. The visible name must still match the approved host. A client that uses the real thing can hide a different name inside, so a hijacked agent could reach another site on the same provider, such as a shared CDN. Taint checks still cut the tunnel, and `connect_closed` notes when Encrypted Client Hello was used.
+- Chrome and Edge always send Encrypted Client Hello, so they need `allow_encrypted_client_hello: true`. NetDIFT accepts it only on origins that get no trust: `role: "external"`, `integrity: "untrusted"`, and no `allow_egress_in_trifecta`. The visible name must still match the approved host. Browsers behind a proxy normally send random filler, which looks the same as the real thing, and show the real name. If a browser uses the real thing and shows its provider's name instead, the tunnel is refused. A client that uses the real thing can hide a different name inside, so a hijacked agent could reach another site on the same provider, such as a shared CDN. Taint checks still cut the tunnel, and `connect_closed` notes when Encrypted Client Hello was used.
 - Each open tunnel uses one of the `server.max_connections` slots (64 by default) until it closes or has been idle for `server.tunnel_idle_timeout_seconds` (300 by default).
 
 ---

@@ -146,7 +146,9 @@ pub struct OriginRule {
     pub allow_connect: bool,
     /// Accept tunnels whose TLS handshake carries Encrypted Client Hello, as Chrome and Edge
     /// always send. The visible server name must still match, but NetDIFT cannot tell whether
-    /// a different name is hidden inside. Needs `allow_connect`.
+    /// a different name is hidden inside. Because the real site is then unproven, this needs
+    /// `allow_connect` and an origin that gets no trust: external, untrusted, and without
+    /// `allow_egress_in_trifecta`.
     #[serde(default)]
     pub allow_encrypted_client_hello: bool,
 }
@@ -154,6 +156,15 @@ pub struct OriginRule {
 impl OriginRule {
     pub fn label(&self) -> SecurityLabel {
         SecurityLabel::new(self.integrity, self.confidentiality)
+    }
+
+    /// Whether tunnels to this origin may use Encrypted Client Hello.
+    pub fn accepts_encrypted_client_hello(&self) -> bool {
+        self.allow_encrypted_client_hello
+            && self.allow_connect
+            && self.role == OriginRole::External
+            && self.integrity == Integrity::Untrusted
+            && !self.allow_egress_in_trifecta
     }
 
     pub fn matches_host(&self, host: &str) -> bool {
@@ -376,10 +387,10 @@ impl PolicyConfig {
         if let Some(origin) = self
             .origins
             .iter()
-            .find(|o| o.allow_encrypted_client_hello && !o.allow_connect)
+            .find(|o| o.allow_encrypted_client_hello && !o.accepts_encrypted_client_hello())
         {
             return Err(format!(
-                "origin {:?}: allow_encrypted_client_hello has no effect without allow_connect: true",
+                "origin {:?}: allow_encrypted_client_hello needs allow_connect: true, role: external, integrity: untrusted, and allow_egress_in_trifecta: false, because the real site can be hidden",
                 origin.name
             ));
         }
@@ -799,19 +810,35 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_client_hello_is_off_by_default_and_needs_allow_connect() {
+    fn encrypted_client_hello_is_off_by_default_and_needs_an_untrusted_external_origin() {
         let mut policy = PolicyConfig::default();
         assert!(policy
             .origins
             .iter()
             .all(|o| !o.allow_encrypted_client_hello));
-        policy.origins[0].allow_encrypted_client_hello = true;
-        assert!(policy
-            .validate()
-            .unwrap_err()
-            .contains("without allow_connect"));
-        policy.origins[0].allow_connect = true;
+        let good = OriginRule {
+            role: OriginRole::External,
+            integrity: Integrity::Untrusted,
+            allow_egress_in_trifecta: false,
+            allow_connect: true,
+            allow_encrypted_client_hello: true,
+            ..policy.origins[0].clone()
+        };
+        policy.origins[0] = good.clone();
         assert!(policy.validate().is_ok());
+        let edits: [fn(&mut OriginRule); 5] = [
+            |o| o.allow_connect = false,
+            |o| o.role = OriginRole::Standard,
+            |o| o.integrity = Integrity::Trusted,
+            |o| o.integrity = Integrity::SemiTrusted,
+            |o| o.allow_egress_in_trifecta = true,
+        ];
+        for edit in edits {
+            policy.origins[0] = good.clone();
+            edit(&mut policy.origins[0]);
+            let err = policy.validate().unwrap_err();
+            assert!(err.contains("allow_encrypted_client_hello"), "{err}");
+        }
     }
 
     #[test]

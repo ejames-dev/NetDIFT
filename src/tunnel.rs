@@ -160,6 +160,9 @@ impl<'a> Reader<'a> {
 /// CDN address, so without this a tunnel to an approved host could reach another site.
 pub(crate) fn check_server_name(hello: &ClientHello, host: &str) -> Result<(), String> {
     match (&hello.server_name, host.parse::<IpAddr>().is_ok()) {
+        (None, true) if hello.encrypted => {
+            Err("the TLS handshake hides the server name and shows no other".to_string())
+        }
         (None, true) => Ok(()),
         (Some(name), false) if name.eq_ignore_ascii_case(host) => Ok(()),
         (Some(name), _) => Err(format!("the TLS handshake asks for {name:?} instead")),
@@ -424,6 +427,11 @@ pub(crate) mod tests {
         assert!(check_server_name(&named("API.example.com"), "api.example.com").is_ok());
         assert!(check_server_name(&unnamed, "192.0.2.1").is_ok());
         assert!(check_server_name(&unnamed, "2001:db8::1").is_ok());
+        let hidden = ClientHello {
+            server_name: None,
+            encrypted: true,
+        };
+        assert!(check_server_name(&hidden, "192.0.2.1").is_err());
         assert!(check_server_name(&named("evil.example"), "api.example.com").is_err());
         assert!(check_server_name(&named("evil.example"), "192.0.2.1").is_err());
         assert!(check_server_name(&unnamed, "api.example.com").is_err());
