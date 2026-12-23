@@ -144,11 +144,27 @@ pub struct OriginRule {
     /// requests inside, so this is refused for roles whose rules depend on reading them.
     #[serde(default)]
     pub allow_connect: bool,
+    /// Accept tunnels whose TLS handshake carries Encrypted Client Hello, as Chrome and Edge
+    /// always send. The visible server name must still match, but NetDIFT cannot tell whether
+    /// a different name is hidden inside. Because the real site is then unproven, this needs
+    /// `allow_connect` and an origin that gets no trust: external, untrusted, and without
+    /// `allow_egress_in_trifecta`.
+    #[serde(default)]
+    pub allow_encrypted_client_hello: bool,
 }
 
 impl OriginRule {
     pub fn label(&self) -> SecurityLabel {
         SecurityLabel::new(self.integrity, self.confidentiality)
+    }
+
+    /// Whether tunnels to this origin may use Encrypted Client Hello.
+    pub fn accepts_encrypted_client_hello(&self) -> bool {
+        self.allow_encrypted_client_hello
+            && self.allow_connect
+            && self.role == OriginRole::External
+            && self.integrity == Integrity::Untrusted
+            && !self.allow_egress_in_trifecta
     }
 
     pub fn matches_host(&self, host: &str) -> bool {
@@ -368,6 +384,16 @@ impl PolicyConfig {
                 origin.name
             ));
         }
+        if let Some(origin) = self
+            .origins
+            .iter()
+            .find(|o| o.allow_encrypted_client_hello && !o.accepts_encrypted_client_hello())
+        {
+            return Err(format!(
+                "origin {:?}: allow_encrypted_client_hello needs allow_connect: true, role: external, integrity: untrusted, and allow_egress_in_trifecta: false, because the real site can be hidden",
+                origin.name
+            ));
+        }
         if !self.telemetry.otlp_endpoint.is_empty() {
             crate::otlp::parse_endpoint(&self.telemetry.otlp_endpoint)
                 .map_err(|e| format!("invalid telemetry.otlp_endpoint: {e}"))?;
@@ -456,6 +482,7 @@ impl PolicyConfig {
             allow_egress_in_trifecta: false,
             upstream_tls: false,
             allow_connect: false,
+            allow_encrypted_client_hello: false,
         }
     }
 
@@ -642,6 +669,7 @@ fn default_origins() -> Vec<OriginRule> {
             allow_egress_in_trifecta: false,
             upstream_tls: false,
             allow_connect: false,
+            allow_encrypted_client_hello: false,
         },
         OriginRule {
             name: "internal-cicd".to_string(),
@@ -657,6 +685,7 @@ fn default_origins() -> Vec<OriginRule> {
             allow_egress_in_trifecta: false,
             upstream_tls: false,
             allow_connect: false,
+            allow_encrypted_client_hello: false,
         },
         OriginRule {
             name: "internal-mcp-admin".to_string(),
@@ -667,6 +696,7 @@ fn default_origins() -> Vec<OriginRule> {
             allow_egress_in_trifecta: false,
             upstream_tls: false,
             allow_connect: false,
+            allow_encrypted_client_hello: false,
         },
         OriginRule {
             name: "peer-agents".to_string(),
@@ -680,6 +710,7 @@ fn default_origins() -> Vec<OriginRule> {
             allow_egress_in_trifecta: true,
             upstream_tls: false,
             allow_connect: false,
+            allow_encrypted_client_hello: false,
         },
         OriginRule {
             name: "internal-docs".to_string(),
@@ -690,6 +721,7 @@ fn default_origins() -> Vec<OriginRule> {
             allow_egress_in_trifecta: true,
             upstream_tls: false,
             allow_connect: false,
+            allow_encrypted_client_hello: false,
         },
         OriginRule {
             name: "llm-inference-api".to_string(),
@@ -704,6 +736,7 @@ fn default_origins() -> Vec<OriginRule> {
             allow_egress_in_trifecta: true,
             upstream_tls: true,
             allow_connect: false,
+            allow_encrypted_client_hello: false,
         },
         OriginRule {
             name: "public-github".to_string(),
@@ -718,6 +751,7 @@ fn default_origins() -> Vec<OriginRule> {
             allow_egress_in_trifecta: false,
             upstream_tls: false,
             allow_connect: false,
+            allow_encrypted_client_hello: false,
         },
         OriginRule {
             name: "external-webhooks-and-web".to_string(),
@@ -728,6 +762,7 @@ fn default_origins() -> Vec<OriginRule> {
             allow_egress_in_trifecta: false,
             upstream_tls: false,
             allow_connect: false,
+            allow_encrypted_client_hello: false,
         },
     ]
 }
@@ -771,6 +806,38 @@ mod tests {
             policy.origins[0].allow_connect = true;
             policy.origins[0].role = role;
             assert_eq!(policy.validate().is_ok(), valid, "{role:?}");
+        }
+    }
+
+    #[test]
+    fn encrypted_client_hello_is_off_by_default_and_needs_an_untrusted_external_origin() {
+        let mut policy = PolicyConfig::default();
+        assert!(policy
+            .origins
+            .iter()
+            .all(|o| !o.allow_encrypted_client_hello));
+        let good = OriginRule {
+            role: OriginRole::External,
+            integrity: Integrity::Untrusted,
+            allow_egress_in_trifecta: false,
+            allow_connect: true,
+            allow_encrypted_client_hello: true,
+            ..policy.origins[0].clone()
+        };
+        policy.origins[0] = good.clone();
+        assert!(policy.validate().is_ok());
+        let edits: [fn(&mut OriginRule); 5] = [
+            |o| o.allow_connect = false,
+            |o| o.role = OriginRole::Standard,
+            |o| o.integrity = Integrity::Trusted,
+            |o| o.integrity = Integrity::SemiTrusted,
+            |o| o.allow_egress_in_trifecta = true,
+        ];
+        for edit in edits {
+            policy.origins[0] = good.clone();
+            edit(&mut policy.origins[0]);
+            let err = policy.validate().unwrap_err();
+            assert!(err.contains("allow_encrypted_client_hello"), "{err}");
         }
     }
 

@@ -24,6 +24,9 @@ server:
 # requests it with http://. NetDIFT inspects these requests.
 # Set allow_connect: true to accept CONNECT tunnels, which most clients use for https:// URLs.
 # NetDIFT checks the host but cannot see what is inside.
+# Chrome and Edge also need allow_encrypted_client_hello: true. A client can then hide the real
+# site name from NetDIFT, so a tunnel could reach another site on the same CDN. It is accepted
+# only with role external, integrity untrusted, and allow_egress_in_trifecta: false.
 origins:
   - name: "internal-vault"
     host_patterns:
