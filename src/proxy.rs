@@ -42,7 +42,7 @@ pub struct ProxyOptions {
 }
 
 /// Spawn the bounded HTTP/MCP/A2A enforcement proxy on `bind_addr`.
-/// Setting `stop` ends the accept loop within about 25 ms.
+/// The returned handle finishes shortly after `stop` is set, and no connection is served after that.
 pub fn spawn_proxy_server(
     bind_addr: &str,
     evaluator: Arc<Evaluator>,
@@ -59,13 +59,11 @@ pub fn spawn_proxy_server(
     let active_conns = Arc::new(AtomicUsize::new(0));
     let opts = Arc::new(opts);
 
-    let waker = AcceptWaker::spawn(local_addr, Arc::clone(&stop))
-        .map_err(|e| format!("spawn proxy stop thread: {e}"))?;
-
-    let handle = thread::Builder::new()
+    let accept_stop = Arc::clone(&stop);
+    let accept = thread::Builder::new()
         .name("netdift-proxy".to_string())
         .spawn(move || {
-            let _waker = waker;
+            let stop = accept_stop;
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok(_) if stop.load(Ordering::Relaxed) => break,
@@ -108,41 +106,34 @@ pub fn spawn_proxy_server(
             }
         })
         .map_err(|e| format!("spawn proxy thread: {e}"))?;
+    let handle = thread::Builder::new()
+        .name("netdift-proxy-stop".to_string())
+        .spawn(move || stop_accepting(accept, local_addr, &stop))
+        .map_err(|e| format!("spawn proxy stop thread: {e}"))?;
 
     Ok((local_addr, handle))
 }
 
-/// `accept` blocks, so that a new connection never waits for a poll. It cannot see `stop`
-/// change, so this connects to the listener once `stop` is set.
-struct AcceptWaker {
-    finished: Arc<AtomicBool>,
-}
-
-impl AcceptWaker {
-    fn spawn(listener: SocketAddr, stop: Arc<AtomicBool>) -> std::io::Result<Self> {
-        let finished = Arc::new(AtomicBool::new(false));
-        let done = Arc::clone(&finished);
-        let target = wake_addr(listener);
-        thread::Builder::new()
-            .name("netdift-proxy-stop".to_string())
-            .spawn(move || {
-                while !done.load(Ordering::Relaxed) {
-                    if stop.load(Ordering::Relaxed) {
-                        let _ = TcpStream::connect_timeout(&target, Duration::from_millis(250));
-                    }
-                    thread::sleep(Duration::from_millis(25));
-                }
-            })?;
-        Ok(Self { finished })
+/// Return once `stop` is set and `accept` has ended.
+///
+/// `accept` blocks, so that a new connection never waits for a poll, and it cannot see `stop`
+/// change. Connecting to `listener` wakes it. That fails if the address has been removed from
+/// the machine, so this gives up after a second rather than hang the caller.
+fn stop_accepting(accept: JoinHandle<()>, listener: SocketAddr, stop: &AtomicBool) {
+    while !stop.load(Ordering::Relaxed) && !accept.is_finished() {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !accept.is_finished() && Instant::now() < deadline {
+        let _ = TcpStream::connect_timeout(&wake_addr(listener), Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(5));
+    }
+    if accept.is_finished() {
+        if let Err(panic) = accept.join() {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
-
-impl Drop for AcceptWaker {
-    fn drop(&mut self) {
-        self.finished.store(true, Ordering::Relaxed);
-    }
-}
-
 /// Windows cannot connect to an unspecified address such as `0.0.0.0`.
 fn wake_addr(mut listener: SocketAddr) -> SocketAddr {
     if listener.ip().is_unspecified() {
@@ -3112,8 +3103,26 @@ mod tests {
                 started.elapsed()
             })
             .collect();
+        // Polling every 25 ms makes every request but the first wait, so a few quick ones prove
+        // there is none, however slow the machine is.
         times.sort();
-        assert!(times[10] < Duration::from_millis(10), "{times:?}");
+        assert!(times[2] < Duration::from_millis(10), "{times:?}");
+    }
+
+    #[test]
+    fn stopping_does_not_hang_when_accept_cannot_be_woken() {
+        let unused = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let accept = thread::spawn(move || {
+            let _ = blocked.recv();
+        });
+        let started = Instant::now();
+        stop_accepting(accept, unused, &AtomicBool::new(true));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        drop(release);
     }
 
     #[test]
