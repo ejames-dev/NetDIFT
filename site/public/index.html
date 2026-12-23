@@ -142,7 +142,7 @@
     </section>
 
     <section class="kpis" aria-label="Benchmark metrics">
-      <div class="kpi"><div class="kpi-val orange">~10.7 µs</div><div class="kpi-label">Mean Policy Decision Time</div></div>
+      <div class="kpi"><div class="kpi-val orange">~10.5 µs</div><div class="kpi-label">Benchmark Time per Evaluation</div></div>
       <div class="kpi"><div class="kpi-val green">100.0%</div><div class="kpi-label">Attack Containment Recall</div></div>
       <div class="kpi"><div class="kpi-val green">0.0%</div><div class="kpi-label">Clean-Agent FPR</div></div>
       <div class="kpi"><div class="kpi-val green">$0.00</div><div class="kpi-label">LLM Judge Spend</div></div>
@@ -183,7 +183,7 @@ cd NetDIFT
 # Run the live 8-step red-team containment demo + loopback Admin Web Console (127.0.0.1:8091)
 cargo run --release -- demo --keep-alive
 
-# Run the reproducible 5-cohort containment &amp; wire-latency benchmark
+# Run the reproducible 5-cohort containment &amp; timing benchmark
 cargo run --release -- bench --sessions 10</code></pre>
 
     <section class="suite">

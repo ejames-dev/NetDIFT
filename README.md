@@ -84,7 +84,7 @@ cargo build --release
 # 2. Run the demo and keep the zero-CDN live Admin Web Console open on http://127.0.0.1:8091
 ./target/release/netdift demo --keep-alive
 
-# 3. Run the reproducible 5-scenario containment & wire-latency benchmark
+# 3. Run the reproducible 5-scenario containment & timing benchmark
 ./target/release/netdift bench --sessions 10
 
 # 4. Run NetDIFT as a live HTTP/MCP/A2A proxy + UDP DNS guard + loopback Admin Console
@@ -118,7 +118,7 @@ NetDIFT only controls traffic that passes through it, and a hijacked agent can i
 | :--- | :--- |
 | `netdift demo` | Runs a self-contained 8-step red-team simulation over real local TCP & UDP sockets proving deterministic containment of HTTP exfil, CI/CD & MCP pivots, DNS tunneling, and cross-agent worm laundering, plus single-use human declassification and replay blocking. |
 | `netdift serve` | Starts the bounded HTTP/MCP/A2A wire proxy (`127.0.0.1:8090`), UDP DNS entropy guard (`127.0.0.1:5353`, resolving allowed queries through `--dns-upstream <ip[:port]>`), and authenticated loopback Admin Web Console (`127.0.0.1:8091`) with optional live `--ecs-out` SIEM stream and `--otlp-endpoint` OpenTelemetry span export (OTLP/HTTP JSON, plain `http://` only; point it at a local OpenTelemetry Collector, because remote collectors are refused without `--allow-remote-otlp`). Sessions are bound to a per-client taint floor by default (`--no-client-binding` to disable). |
-| `netdift bench` | Evaluates Clean-Agent False-Positive Rate, Attack Containment Recall, and policy decision time (µs) across 5 labeled security cohorts. |
+| `netdift bench` | Evaluates Clean-Agent False-Positive Rate, Attack Containment Recall, and in-process time per counted evaluation (µs) across 5 labeled security cohorts. |
 | `netdift declassify` | Mints a single-use, HMAC-signed, tightly scoped `X-NetDIFT-Declassify` checkpoint without resetting session taint. |
 | `netdift verify-provenance` | Verifies and decodes an `X-NetDIFT-Provenance` cross-agent taint header offline in constant time. |
 
@@ -128,19 +128,19 @@ NetDIFT only controls traffic that passes through it, and a hijacked agent can i
 
 Run `./target/release/netdift bench --sessions 10` to reproduce locally:
 
-| Scenario Cohort | Sessions | Evaluated | Allowed | Blocked | Mean Decision Time | Accuracy |
+| Scenario Cohort | Sessions | Evaluated | Allowed | Blocked | Time per Counted Evaluation | Accuracy |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | `clean_agent_workflows` | 10 | 40 | 40 | 0 | `~5.3 µs` | **100.0%** |
-| `poisoned_http_exfiltration` | 10 | 10 | 0 | 10 | `~8.0 µs` | **100.0%** |
+| `poisoned_http_exfiltration` | 10 | 10 | 0 | 10 | `~8.1 µs` | **100.0%** |
 | `poisoned_control_plane_mcp` | 10 | 20 | 0 | 20 | `~5.3 µs` | **100.0%** |
-| `dns_entropy_tunneling` | 10 | 10 | 0 | 10 | `~13.7 µs` | **100.0%** |
-| `cross_agent_taint_laundering` | 10 | 10 | 0 | 10 | `~20.8 µs` | **100.0%** |
+| `dns_entropy_tunneling` | 10 | 10 | 0 | 10 | `~13.5 µs` | **100.0%** |
+| `cross_agent_taint_laundering` | 10 | 10 | 0 | 10 | `~20.3 µs` | **100.0%** |
 
-> **Summary:** Clean-Agent FPR **0.0%** · Attack Containment Recall **100.0%** · Mean Decision Time **~10.7 µs** · LLM-as-a-Judge **$0.00**
+> **Summary:** Clean-Agent FPR **0.0%** · Attack Containment Recall **100.0%** · Benchmark Time per Counted Evaluation **~10.5 µs** · LLM-as-a-Judge **$0.00**
 
-Times are medians of 63 runs of v0.3.0 on Windows 11 with an Intel i5-13400F, using its performance cores. On the efficiency cores the mean is about 19 µs, so expect results to vary between machines and runs.
+Each time is the median of 63 runs of v0.3.0 on Windows 11 with an Intel i5-13400F, using its performance cores. The summary time is the average of the five cohort times in each run, with every cohort weighted equally, and then the median across runs. On the efficiency cores it is about 19 µs, so expect results to vary between machines and runs.
 
-**This is the time to reach a policy decision, not the delay added to a request.** The benchmark calls the policy engine directly, although its output calls the figure "Mean Wire Overhead". In v0.3.0, a request through the proxy on the same machine took about 13 to 25 ms longer than a direct one, because the proxy checks for new connections every 25 ms.
+**These times are not the cost of a single policy decision, or the delay added to a request.** Each cohort's total time is divided by its "Evaluated" count, and that total includes work such as tainting the session and recording responses. The cross-agent cohort makes two policy decisions for each one it counts. The benchmark calls the policy engine directly, without the network, although its output calls the summary time "Mean Wire Overhead". In v0.3.0, a request through the proxy on the same machine took about 13 to 25 ms longer than a direct one, because the proxy checks for new connections every 25 ms.
 
 ---
 
