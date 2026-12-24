@@ -52,6 +52,8 @@ printf 'NETDIFT_SECRET=%s\nNETDIFT_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" "
 
 Then edit `/etc/netdift/policy.yaml` so that `origins` describes your own services. List every internal name with a role other than `external`. NetDIFT refuses to connect an `external` name to a private address, over both HTTP and DNS.
 
+By default the agent can still read from sites you have not listed over `http://`. If it should reach only the hosts you list, remove the `"*"` origin and set `enforcement.block_unlisted_origins: true`. This needs a version newer than v0.3.1. The network rules below are still needed, because the setting only covers traffic that passes through NetDIFT. Origins with `allow_encrypted_client_hello: true` keep the CDN gap described above.
+
 ## Option A: network namespace
 
 The agent gets its own network with one link to the host. NetDIFT listens on the host's end, `10.200.0.1`. The agent's network has no default route, so nothing else is reachable.

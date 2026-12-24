@@ -483,6 +483,16 @@ fn evaluate_dns_with_label(
                 query.qname
             ),
         )
+    } else if policy.blocks_unlisted_dns_name(&query.qname) {
+        (
+            false,
+            REFUSED,
+            "dns_unlisted_origin".to_string(),
+            format!(
+                "DNS REFUSED: '{}' is not listed under origins, and enforcement.block_unlisted_origins is on",
+                query.qname
+            ),
+        )
     } else if !exact_allowlisted
         && label.confidentiality >= Confidentiality::Confidential
         && suspicious_tunnel
@@ -904,7 +914,13 @@ mod tests {
     }
 
     fn forwarding_guard(upstream: SocketAddr) -> (Arc<Evaluator>, Arc<AtomicBool>, UdpSocket) {
-        let mut policy = PolicyConfig::default();
+        forwarding_guard_with(upstream, PolicyConfig::default())
+    }
+
+    fn forwarding_guard_with(
+        upstream: SocketAddr,
+        mut policy: PolicyConfig,
+    ) -> (Arc<Evaluator>, Arc<AtomicBool>, UdpSocket) {
         policy.dns.upstream = upstream.to_string();
         let codec =
             Arc::new(ProvenanceCodec::new(b"netdift-dns-unit-test-secret-key!", 8).expect("codec"));
@@ -988,6 +1004,28 @@ mod tests {
         let resp = ask(&client, &build_dns_query(2, "vault.internal", 1).unwrap());
         assert_eq!(resp[3] & 0x0F, 0);
         assert_eq!(resp[resp.len() - 4..], [169, 254, 169, 254]);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn blocked_unlisted_names_never_reach_the_upstream() {
+        let (upstream, seen) = stub_upstream([93, 184, 216, 34]);
+        let mut policy = PolicyConfig::default();
+        policy.origins.retain(|o| o.name == "public-github");
+        policy.enforcement.block_unlisted_origins = true;
+        let (eval, stop, client) = forwarding_guard_with(upstream, policy);
+
+        // api.openai.com is in the default dns.allowlisted_domains, which does not list a site.
+        for name in ["evil.example", "github.com.evil.example", "api.openai.com"] {
+            let resp = ask(&client, &build_dns_query(1, name, 1).unwrap());
+            assert_eq!(resp[3] & 0x0F, REFUSED, "{name}");
+        }
+        assert!(has_rule(&eval, "dns_unlisted_origin"));
+        assert!(seen.lock().unwrap().is_empty());
+
+        let resp = ask(&client, &build_dns_query(2, "GitHub.com", 1).unwrap());
+        assert_eq!(resp[3] & 0x0F, 0);
+        assert_eq!(seen.lock().unwrap().len(), 1);
         stop.store(true, Ordering::Relaxed);
     }
 

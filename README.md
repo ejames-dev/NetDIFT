@@ -149,7 +149,7 @@ Each time is the median of 63 runs of v0.3.0 on Windows 11 with an Intel i5-1340
 - **Audited Cryptography:** Constant-time HMAC-SHA256 (`hmac`, `sha2`, `subtle`) with isolated domain-separated subkeys for `X-NetDIFT-Provenance` and `X-NetDIFT-Declassify`, plus fail-closed tamper escalation and single-use `jti` nonce replay protection.
 - **Anti-SSRF & Protocol Smuggling Defenses:** Rejects `Content-Length` + `Transfer-Encoding` smuggling, duplicate/mismatched `Host` headers, HTTP method-override headers, MCP JSON-RPC batch-array hiding (`[read_file, exec_shell]`), and DNS-rebinding/SSRF to loopback, IMDS (`169.254.169.254`), or private RFC1918 IPs on external origins.
 - **Client-Bound Session Taint:** Every session shares a monotonic taint floor with its client address (all loopback sources collapse to one client, IPv6 is keyed by `/64`), so a hijacked agent cannot shed taint by switching `X-NetDIFT-Session` values. UDP DNS queries are judged against the querying client's floor, falling back to the gateway-wide high-water mark for unknown clients.
-- **Fail-Closed By Construction:** Unknown MCP tools, unclassified external origins, saturated tainted session/nonce tables, and malformed/forged provenance headers all fail closed.
+- **Fail-Closed By Construction:** Unknown MCP tools, saturated tainted session/nonce tables, and malformed/forged provenance headers all fail closed. Unlisted hosts are treated as untrusted, and `block_unlisted_origins: true` refuses them outright.
 - **Hardened Loopback Console & Reports:** Authenticated `POST /api/declassify` (`X-NetDIFT-Admin-Token`), strict loopback `Host` DNS-rebinding checks, strict CSP, zero external CDNs, zero `innerHTML`, and `0600` Unix permissions (with symlink refusal) on exported ECS JSONL and HTML reports.
 
 ---
@@ -202,6 +202,9 @@ CI runs every target for 2 minutes on each push and pull request, and for 30 min
 ### v0.3.1: Browser agents
 - [x] Chrome and Edge through `CONNECT` tunnels (`allow_encrypted_client_hello`, off by default)
 - [x] Accept proxy connections without a polling delay
+
+### Next release
+- [x] Refuse every host that is not in the policy (`block_unlisted_origins`, off by default)
 
 ### v0.4.0: TLS inspection
 - [ ] Optional inspection of `CONNECT` tunnels with an explicitly configured enterprise CA

@@ -367,11 +367,21 @@ impl Evaluator {
         // Inspect MCP payload (batch-aware) when body is present or origin is an MCP server.
         let mcp_inspection = body.map(inspect_mcp_body);
         let mut effective_mcp_tool = req.mcp_tool.clone();
-        // A tunnel is not the single, scoped request a declassification token approves.
-        let mut allow_declassification = !is_connect;
+        let unlisted = self.policy.blocks_unlisted_host(&req.target_host);
+        // A tunnel is not the single, scoped request a declassification token approves, and a
+        // token makes an exception to the taint rules, not to the list of allowed hosts.
+        let mut allow_declassification = !is_connect && !unlisted;
 
         // Step 4: Deterministic capability-attenuation rule chain.
-        let blocked_rule: Option<(&'static str, String)> = if is_connect {
+        let blocked_rule: Option<(&'static str, String)> = if unlisted {
+            Some((
+                "unlisted_origin",
+                format!(
+                    "{} is not listed under origins, and enforcement.block_unlisted_origins is on",
+                    req.target_host
+                ),
+            ))
+        } else if is_connect {
             self.connect_rule(current_label, &origin, &req.target_host)
         } else if self.policy.enforcement.block_privileged_mcp_when_untrusted
             && current_label.integrity >= Integrity::Untrusted
@@ -527,7 +537,7 @@ impl Evaluator {
                             Verdict::Block,
                             blk_rule.to_string(),
                             format!(
-                                "{blk_reason}; declassification rejected for a CONNECT tunnel or a batch or uninspectable MCP payload"
+                                "{blk_reason}; declassification rejected for an unlisted host, a CONNECT tunnel, or a batch or uninspectable MCP payload"
                             ),
                             None,
                         )
@@ -1368,6 +1378,57 @@ mod tests {
         let dec_replay = eval.evaluate_egress(&exact, now);
         assert_eq!(dec_replay.verdict, Verdict::Block);
         assert!(dec_replay.reason.contains("replay"));
+    }
+
+    #[test]
+    fn unlisted_origins_are_blocked_for_every_request_kind_and_token() {
+        let mut cfg = PolicyConfig::default();
+        cfg.origins.pop();
+        cfg.enforcement.block_unlisted_origins = true;
+        cfg.validate().expect("valid policy");
+        let codec = ProvenanceCodec::new(b"netdift-unlisted-unit-test-key!!!", 8).expect("codec");
+        let eval = Evaluator::new(Arc::new(cfg), Arc::new(codec), SessionStore::new(120, 500));
+        let now = Utc::now();
+
+        for method in ["GET", "HEAD", "POST", "CONNECT"] {
+            let dec = eval.evaluate_egress(&base_req("s", method, "evil.example", "/"), now);
+            assert_eq!(dec.verdict, Verdict::Block, "{method}");
+            assert_eq!(dec.rule_id, "unlisted_origin", "{method}");
+        }
+        let mut mcp = base_req("s", "POST", "evil.example", "/mcp");
+        mcp.mcp_tool = Some("read_file".to_string());
+        assert_eq!(eval.evaluate_egress(&mcp, now).rule_id, "unlisted_origin");
+
+        let (token, claim) = eval
+            .codec()
+            .mint_declassification(
+                "s",
+                "GET",
+                "evil.example",
+                "/",
+                None,
+                "secops@acme.corp",
+                "test",
+                300,
+                now,
+            )
+            .expect("mint token");
+        let mut with_token = base_req("s", "GET", "evil.example", "/");
+        with_token.declassify_header = Some(token);
+        let dec = eval.evaluate_egress(&with_token, now);
+        assert_eq!(dec.verdict, Verdict::Block);
+        assert_eq!(dec.rule_id, "unlisted_origin");
+        assert!(
+            eval.store()
+                .consume_declassification_nonce(&claim.jti, claim.expires_at, now),
+            "the refused token is not used up"
+        );
+
+        let listed = eval.evaluate_egress(&base_req("s", "GET", "github.com", "/"), now);
+        assert_eq!(listed.verdict, Verdict::Allow);
+        // Listing a host does not opt it in to tunnels.
+        let tunnel = eval.evaluate_egress(&base_req("s", "CONNECT", "github.com", ""), now);
+        assert_eq!(tunnel.rule_id, "connect_not_allowed");
     }
 
     #[test]

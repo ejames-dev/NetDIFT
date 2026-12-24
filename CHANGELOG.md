@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Allow only listed sites:** Setting `enforcement.block_unlisted_origins: true` refuses every host and DNS name that no entry under `origins` matches, with rule `unlisted_origin` or `dns_unlisted_origin`. Until now an unlisted site was treated as untrusted, but a plain `http://` read from it was still allowed. Off by default. NetDIFT does not start if an origin has a catch-all pattern, such as the default policy's `"*"` entry, because the setting would then do nothing. Declassification tokens do not override it. Origins with `allow_encrypted_client_hello: true` can still be used to reach another site on the same CDN. `EnforcementConfig` has a new public field, so code that builds it field by field needs updating.
+
 ## [0.3.1] - 2026-12-23
 
 ### Added
