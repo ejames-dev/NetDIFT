@@ -411,7 +411,7 @@ impl PolicyConfig {
                 .find(|o| o.host_patterns.iter().any(|p| is_catch_all(p)))
             {
                 return Err(format!(
-                    "enforcement.block_unlisted_origins has no effect while origin {:?} matches every host; remove its catch-all pattern and list the hosts you want to allow under origins",
+                    "enforcement.block_unlisted_origins cannot be used while origin {:?} has a catch-all pattern such as \"*\" or \"*.*\"; remove it and list the hosts you want to allow under origins",
                     origin.name
                 ));
             }

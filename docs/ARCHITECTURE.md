@@ -63,7 +63,8 @@ To allow only the hosts you list, remove any `"*"` entry and set `enforcement.bl
 - Requests and tunnels to an unlisted host get `403` with rule `unlisted_origin`, and no connection is made.
 - DNS queries for an unlisted name get `REFUSED` with rule `dns_unlisted_origin` and are not forwarded. `dns.allowlisted_domains` does not list a site. It only relaxes the taint rules for names that `origins` already matches. With `dns.enabled: false`, names are not checked.
 - A declassification token does not help, because tokens make exceptions to the taint rules only.
-- NetDIFT does not start if an origin's pattern matches every host. Broad patterns such as `*.com` are accepted.
+- NetDIFT does not start if an origin has a pattern that names no part of a host, such as `*` or `*.*`. Broad patterns such as `*.com` are accepted.
+- On an origin with `allow_encrypted_client_hello: true`, a client can hide a different site name inside an approved tunnel, so it could still reach an unlisted site on the same provider. Chrome and Edge need that setting, so NetDIFT accepts the two together. See [CONNECT tunnels](#connect-tunnels-srctunnelrs).
 
 ---
 
