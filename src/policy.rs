@@ -249,6 +249,11 @@ pub struct EnforcementConfig {
     pub fail_closed_on_forged_provenance: bool,
     #[serde(default = "default_true")]
     pub detect_query_exfiltration: bool,
+    /// Refuse every host and DNS name that no entry in `origins` matches, whatever the
+    /// session's taint. A catch-all pattern such as `*` would match everything, so
+    /// [`PolicyConfig::validate`] rejects the two together.
+    #[serde(default)]
+    pub block_unlisted_origins: bool,
 }
 
 impl Default for EnforcementConfig {
@@ -261,6 +266,7 @@ impl Default for EnforcementConfig {
             propagate_cross_agent_provenance: true,
             fail_closed_on_forged_provenance: true,
             detect_query_exfiltration: true,
+            block_unlisted_origins: false,
         }
     }
 }
@@ -398,6 +404,18 @@ impl PolicyConfig {
                 origin.name
             ));
         }
+        if self.enforcement.block_unlisted_origins {
+            if let Some(origin) = self
+                .origins
+                .iter()
+                .find(|o| o.host_patterns.iter().any(|p| is_catch_all(p)))
+            {
+                return Err(format!(
+                    "enforcement.block_unlisted_origins has no effect while origin {:?} matches every host; remove its catch-all pattern and list the hosts you want to allow under origins",
+                    origin.name
+                ));
+            }
+        }
         if !self.telemetry.otlp_endpoint.is_empty() {
             crate::otlp::parse_endpoint(&self.telemetry.otlp_endpoint)
                 .map_err(|e| format!("invalid telemetry.otlp_endpoint: {e}"))?;
@@ -471,6 +489,22 @@ impl PolicyConfig {
         self.classify_name(&qname.trim_end_matches('.').to_ascii_lowercase())
     }
 
+    /// Whether `block_unlisted_origins` forbids this destination host.
+    pub fn blocks_unlisted_host(&self, host: &str) -> bool {
+        self.blocks_unlisted_name(&normalize_host(host))
+    }
+
+    /// Like [`blocks_unlisted_host`](Self::blocks_unlisted_host), for a name taken from a DNS
+    /// query. See [`classify_dns_name`](Self::classify_dns_name) for why the two differ.
+    pub fn blocks_unlisted_dns_name(&self, qname: &str) -> bool {
+        self.blocks_unlisted_name(&qname.trim_end_matches('.').to_ascii_lowercase())
+    }
+
+    fn blocks_unlisted_name(&self, name: &str) -> bool {
+        self.enforcement.block_unlisted_origins
+            && !self.origins.iter().any(|o| o.matches_name(name))
+    }
+
     fn classify_name(&self, name: &str) -> OriginRule {
         for rule in &self.origins {
             if rule.matches_name(name) {
@@ -538,6 +572,11 @@ pub fn normalize_host(raw: &str) -> String {
         trimmed
     };
     without_port.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Whether a host pattern names no part of a host, such as `*` or `*.*`.
+fn is_catch_all(pattern: &str) -> bool {
+    pattern.contains('*') && pattern.chars().all(|c| matches!(c, '*' | '.'))
 }
 
 /// Simple glob matching supporting `*` wildcards.
@@ -843,6 +882,35 @@ mod tests {
             let err = policy.validate().unwrap_err();
             assert!(err.contains("allow_encrypted_client_hello"), "{err}");
         }
+    }
+
+    #[test]
+    fn blocking_unlisted_origins_is_off_by_default_and_rejects_catch_all_patterns() {
+        let mut policy = PolicyConfig::default();
+        assert!(!policy.enforcement.block_unlisted_origins);
+        assert!(!policy.blocks_unlisted_host("evil.example"));
+
+        policy.enforcement.block_unlisted_origins = true;
+        let err = policy.validate().unwrap_err();
+        assert!(err.contains("external-webhooks-and-web"), "{err}");
+        policy.origins.pop();
+        policy.validate().expect("no catch-all left");
+
+        for pattern in ["*", "**", "*.*", "*."] {
+            policy.origins[0].host_patterns = vec!["ok.test".to_string(), pattern.to_string()];
+            assert!(policy.validate().is_err(), "{pattern}");
+        }
+        policy.origins[0].host_patterns = vec!["*.wiki.test".to_string(), "10.0.0.*".to_string()];
+        policy.validate().expect("specific wildcards are fine");
+
+        for host in ["EN.wiki.test:443", "en.wiki.test.", "10.0.0.7:80"] {
+            assert!(!policy.blocks_unlisted_host(host), "{host}");
+        }
+        for host in ["wiki.test.evil.example", "evil.example:80", "[::1]:80", ""] {
+            assert!(policy.blocks_unlisted_host(host), "{host}");
+        }
+        assert!(policy.blocks_unlisted_dns_name("en.wiki.test:x.evil.example"));
+        assert!(!policy.blocks_unlisted_dns_name("en.wiki.test."));
     }
 
     #[test]

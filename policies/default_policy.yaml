@@ -146,6 +146,9 @@ enforcement:
   propagate_cross_agent_provenance: true
   fail_closed_on_forged_provenance: true
   detect_query_exfiltration: true
+  # Set to true to refuse every host and DNS name that no entry under origins matches. Remove the
+  # "*" origin above first, because it matches everything and NetDIFT will not start with both.
+  block_unlisted_origins: false
 
 telemetry:
   ecs_output_path: ""

@@ -5,7 +5,7 @@
 **NetDIFT** is a strictly defensive network-layer Dynamic Information Flow Tracking (DIFT) and capability-attenuation gateway designed to protect your own internal AI agents from indirect prompt injection, secret exfiltration, unauthorized control-plane writes, DNS tunneling, and multi-agent taint laundering.
 
 - Enforces deterministic Bell-LaPadula / Biba information-flow rules at the wire layer with **zero probabilistic LLM-as-a-judge** dependencies.
-- Fails closed on unknown MCP tools, unclassified external origins, and forged `X-NetDIFT-Provenance` headers.
+- Fails closed on unknown MCP tools and forged `X-NetDIFT-Provenance` headers. Unlisted hosts are treated as untrusted external sites, or refused entirely with `enforcement.block_unlisted_origins: true`.
 - Binds the proxy, DNS inspector, and Admin Web Console strictly to loopback (`127.0.0.1`) by default.
 
 ## Supported Versions
