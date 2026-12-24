@@ -62,8 +62,8 @@ verify it:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf netdift-v0.3.1-x86_64-unknown-linux-musl.tar.gz
-./netdift-v0.3.1-x86_64-unknown-linux-musl/netdift demo
+tar -xzf netdift-v0.3.2-x86_64-unknown-linux-musl.tar.gz
+./netdift-v0.3.2-x86_64-unknown-linux-musl/netdift demo
 ```
 
 ### Build from source
@@ -203,7 +203,7 @@ CI runs every target for 2 minutes on each push and pull request, and for 30 min
 - [x] Chrome and Edge through `CONNECT` tunnels (`allow_encrypted_client_hello`, off by default)
 - [x] Accept proxy connections without a polling delay
 
-### Next release
+### v0.3.2: Allow only listed sites
 - [x] Refuse every host that is not in the policy (`block_unlisted_origins`, off by default)
 
 ### v0.4.0: TLS inspection
